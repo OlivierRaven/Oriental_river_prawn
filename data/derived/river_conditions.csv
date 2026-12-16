@@ -16,7 +16,7 @@ cell,site,country,range,n_records,first_year,record_lat,record_lon,sources,temp_
 2382800,"Danube near Pozharevo Island, 422.2 rkm",BG,introduced,1,2023,44.070811,26.745933,Kutsarov2025,13.808,1.5519,26.073,2.4125,24.874,7786.9,6603.4,9477,0.075822,0.079736,7787.1,,,river,0.81609,ok,not flagged
 1946500,Brest,BY,introduced,2,2023,52.437202,25.167225,GBIF,9.3868,0.67939,19.701,1.0049,18.737,0.22397,0.041378,0.57905,0.73916,1.659,13.324,,,small water beside a river,-0.021319,ok,not flagged
 2149400,"Racklau harbour, Passau",DE,introduced,2,2023,48.5741,13.4293,Blaha2025; GBIF,10.156,0.80517,19.824,1.3123,19.096,1469.5,1036.7,2075,0.18294,0.22193,1471.4,,,river,-0.011843,ok,not flagged
-2758200,Guadalquivir River mouth,ES,introduced,1,2024,36.775083,-6.694972,DeCarvalhoSouza2025,,,,,,,,,,,,1.7824,36.01,no data,,no data,no data
+2758200,Guadalquivir River mouth,ES,introduced,1,2024,36.775083,-6.361639,DeCarvalhoSouza2025,,,,,,,,,,,240.63,1.1934,35.755,no data,,no data,no data
 2508300,Ajaria,GE,introduced,2,2025,41.646783,41.624872,GBIF,10.399,2.1538,21.021,4.3729,19.386,459.82,168.25,926.03,0.099849,0.10828,459.82,3.1341,18.228,river,-1.7094,ok,not flagged
 2529900,Kakheti,GE,introduced,1,2025,41.245729,45.905584,GBIF,13.09,2.7974,25.469,3.5362,23.624,35.722,13.368,72.04,0.29541,0.35698,35.99,,,river,-0.68445,ok,not flagged
 2184000,"Kövecses pond, Lipót",HU,introduced,3,2023,47.8593,17.465,Blaha2025,12.492,1.8877,22.97,2.5363,22.063,2468,1788,3328.1,0.1218,0.12188,2468.7,,,river,0.5039,ok,not flagged
