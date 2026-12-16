@@ -374,3 +374,7 @@ To cite from a `.qmd` in the project root, add `bibliography: references/referen
 - Old step scripts removed from `scripts/` with `git rm` (code now in `analysis.qmd`; old versions in commit b862aa1). README updated.
 - Tested: a normal render reports every step "up to date, not run" (about 4 minutes, mostly the map). A dummy-step test confirmed: code change or input change or missing output gives a re-run; a comment-only change does not.
 - **Problem found: Quarto cannot render in project mode here.** With `_quarto.yml` present, Quarto writes temporary files inside the project, and the path contains a colon (`Education:work`); Dart Sass reads the colon as its input:output separator and the theme step fails ("Theme file compilation failed"). Reproduced in a test folder `a:b`; the same project without a colon renders. Without `_quarto.yml` (single-file mode) rendering works. Fix: rename the folder `Education:work` (Olivier's decision, outside the project).
+
+**Folder renamed: rendering fixed**
+- Olivier renamed `Education:work` to `Education_work` and updated Positron. The project is now at `/Users/olivierraven/Documents/Education_work/PostDoc/Oriental_river_prawn`. Claude's memory carried over (same project key).
+- Checked: Git intact (commit 1a0923d, one commit ahead of GitHub), disk Disk_OR reachable, no old paths in code or config. `quarto render analysis.qmd` now works with `_quarto.yml` (project mode), and all nine steps reported "up to date, not run".
