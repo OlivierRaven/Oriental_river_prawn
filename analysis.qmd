@@ -19,15 +19,17 @@ This document holds all code of the project and its results. It has three parts:
 
 1. **Records and river basins**: all known records of *M. nipponense* on an interactive map,
    with the river basins they sit in.
-2. **Analysis steps**: where could the species live? River conditions at the records, then
-   four modelling steps, with checks of the modelled water temperature between steps 2 and 3:
+2. **Analysis steps**: where could the species live (steps 1 to 4), and how fast does it
+   spread (step 5a)? River conditions at the records come first, and checks of the modelled
+   water temperature sit between steps 2 and 3:
    - Step 1: the climate model of @Nekrasova2024, recreated as a baseline
    - Step 2: the same model with water variables (DynQual) instead of air climate
    - Water temperature checks: DynQual against measurements (GRQA worldwide, Taiwan)
    - Step 3: climate, water and combined models compared with the same tests
    - Step 4: future suitability with the water model
-3. **Open questions and next steps**, including how the species spreads (step 5), which is a
-   separate question from where it could live.
+   - Step 5a: natural spread along rivers and canals from the Danube front, a separate
+     question from where the species could live
+3. **Open questions and next steps**, including the rest of step 5 (spread by people).
 
 Each section ends with its main findings from the last run (2026-12-16). The logbook in
 `CLAUDE.md` has the full reasoning and every decision.
@@ -4707,14 +4709,351 @@ area |>
 - SSP5-8.5 is now seen as implausibly high; SSP1-2.6 and SSP3-7.0 are the main range. Without
   the two hot models the medians hardly change.
 
+## Step 5a: natural spread along rivers and canals
+
+Where the species *could* live (steps 1 to 4) and how it *gets there* are separate questions.
+This step asks only the second, and only for spread on its own along the water: how fast the
+Danube front has moved, and when it would reach the Main-Danube Canal, the Rhine, the
+Netherlands and France if it kept that speed. Spread by people (step 5b) and whether the water
+on the way is suitable are not included. About 1 minute.
+
+```{r}
+#| label: step-5a-spread-natural
+step_spread_natural <- quote({
+  suppressPackageStartupMessages({
+    library(terra)
+    library(dplyr)
+    library(readr)
+    library(igraph)
+  })
+  # Step 5a: natural spread along rivers and canals, from the Danube invasion front.
+  #
+  # Question: if the prawn keeps spreading on its own along the river network at the speed
+  # seen in the Danube since 2019, when would it reach the Main-Danube Canal, the Rhine, the
+  # Netherlands and France? Spread by people (jumps) is a separate part (step 5b), and so is
+  # whether the water on the way is suitable (steps 2 to 4).
+  #
+  # Network: HydroRIVERS v1.0, Europe, reaches with a mean flow of at least 10 m3/s
+  # (ORD_FLOW 5 or larger rivers), joined through NEXT_DOWN, distance = reach lengths.
+  # HydroRIVERS has no canals; the canals in data/raw/canals.csv are added as links of their
+  # stated length. Movement is allowed both up- and downstream at the same speed.
+  #
+  # Front: records in the Danube basin, snapped to the network (at most max_snap_km away),
+  # placed by their distance from the sea along the river (HydroRIVERS DIST_DN_KM; these
+  # "hydro-km" can differ from official river km by tens of km). For each year, the front is
+  # the top of the continuous chain of records known by then, starting from the sea: a record
+  # more than gap_km above the next lower record starts a gap, and records above a gap count
+  # as jumps (spread by people). With gap_km between 281 and 656 this flags exactly Lipot and
+  # Passau, which Blaha et al. 2025 also see as jumps.
+  #
+  # Speed: early (2019-2023), late (2023-2025) and a straight line through the yearly front
+  # (years with records). Arrival = 2025 + network distance / speed. Detection effort rose
+  # sharply in 2025, so the late speed is probably too high and the early one perhaps too low.
+
+  cache <- "/Volumes/Disk_OR/Freshwater_Invasion_Risk_data/river_prawn_cache"
+  out_dir <- "data/derived/spread_natural"
+  dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
+  dir.create("outputs/figures", recursive = TRUE, showWarnings = FALSE)
+
+  # ---- network --------------------------------------------------------------------------
+  t0 <- Sys.time()
+  riv <- vect(
+    file.path(cache, "HydroRIVERS_v10_eu_shp", "HydroRIVERS_v10_eu_shp", "HydroRIVERS_v10_eu.shp"),
+    query = paste(
+      "SELECT HYRIV_ID, NEXT_DOWN, MAIN_RIV, LENGTH_KM, DIST_DN_KM, DIS_AV_CMS, ORD_FLOW",
+      "FROM HydroRIVERS_v10_eu WHERE ORD_FLOW <= 5"
+    ),
+    extent = ext(-11, 45, 35, 62)
+  )
+  cat(nrow(riv), "river reaches read in", round(difftime(Sys.time(), t0, units = "secs")), "s\n")
+  rv <- as.data.frame(riv)
+  ids <- as.character(rv$HYRIV_ID)
+  len <- setNames(rv$LENGTH_KM, ids)
+  river_edges <- rv |>
+    filter(NEXT_DOWN %in% HYRIV_ID) |>
+    transmute(
+      from = as.character(HYRIV_ID),
+      to = as.character(NEXT_DOWN),
+      km = (len[from] + len[to]) / 2,
+      type = "river"
+    )
+
+  # nearest reach with at least min_flow m3/s; distance in km
+  snap <- function(lon, lat, min_flow = 0) {
+    t(mapply(function(x, y, f) {
+      box <- ext(x - 0.3, x + 0.3, y - 0.2, y + 0.2)
+      cand <- riv[riv$DIS_AV_CMS >= f]
+      cand <- crop(cand, box)
+      if (nrow(cand) == 0) return(c(NA, NA))
+      d <- distance(vect(cbind(x, y), crs = "EPSG:4326"), cand)[1, ]
+      i <- which.min(d)
+      c(cand$HYRIV_ID[i], d[i] / 1000)
+    }, lon, lat, min_flow))
+  }
+
+  canals <- read_csv("data/raw/canals.csv", show_col_types = FALSE)
+  sa <- snap(canals$lon_a, canals$lat_a, canals$min_flow_a)
+  sb <- snap(canals$lon_b, canals$lat_b, canals$min_flow_b)
+  canals <- canals |>
+    mutate(
+      reach_a = as.character(sa[, 1]), snap_km_a = sa[, 2],
+      reach_b = as.character(sb[, 1]), snap_km_b = sb[, 2],
+      flow_a = rv$DIS_AV_CMS[match(reach_a, ids)],
+      flow_b = rv$DIS_AV_CMS[match(reach_b, ids)]
+    )
+  print(as.data.frame(canals |> select(canal, snap_km_a, flow_a, snap_km_b, flow_b)), digits = 3)
+  edges <- bind_rows(
+    river_edges,
+    canals |> transmute(from = reach_a, to = reach_b, km = length_km, type = "canal")
+  )
+  g <- graph_from_data_frame(edges, directed = FALSE, vertices = data.frame(name = ids))
+
+  # ---- Danube records -------------------------------------------------------------------
+  hb <- vect(file.path(cache, "hybas_eu_lev03_v1c", "hybas_eu_lev03_v1c.shp"))
+  danube <- hb[relate(hb, vect(cbind(16.37, 48.21), crs = "EPSG:4326"), "contains")[, 1], ]
+  lit <- read_csv("data/raw/literature_records.csv", show_col_types = FALSE) |>
+    filter(precision != "coarse") |>
+    transmute(site, source, lon = longitude, lat = latitude, year)
+  gb <- read_csv("data/raw/gbif_records.csv", show_col_types = FALSE) |>
+    filter(
+      occurrenceStatus != "ABSENT",
+      is.na(coordinateUncertaintyInMeters) | coordinateUncertaintyInMeters <= 5000
+    ) |>
+    transmute(site = paste0("GBIF ", countryCode, " (", key, ")"), source = "GBIF",
+              lon = decimalLongitude, lat = decimalLatitude, year)
+  rec <- bind_rows(lit, gb) |> filter(!is.na(year), !is.na(lon))
+  inside <- relate(vect(as.matrix(rec[, c("lon", "lat")]), crs = "EPSG:4326"), danube, "intersects")[, 1]
+  rec <- rec[inside, ]
+  s <- snap(rec$lon, rec$lat)
+  rec <- rec |>
+    mutate(reach = as.character(s[, 1]), snap_km = s[, 2],
+           km_from_sea = rv$DIST_DN_KM[match(reach, ids)]) |>
+    filter(snap_km <= max_snap_km)
+  cat(nrow(rec), "dated Danube records within", max_snap_km, "km of the network\n")
+
+  # ---- front by year --------------------------------------------------------------------
+  chain_top <- function(km) {
+    km <- sort(km)
+    top <- km[1]
+    for (k in km[-1]) if (k - top <= gap_km) top <- k else break
+    top
+  }
+  years <- sort(unique(rec$year))
+  front <- tibble(
+    year = years,
+    records_that_year = as.integer(table(factor(rec$year, levels = years))),
+    front_km = sapply(years, function(y) chain_top(rec$km_from_sea[rec$year <= y]))
+  )
+  rec <- rec |>
+    mutate(jump = km_from_sea > front$front_km[match(year, front$year)])
+  print(as.data.frame(front))
+  cat("Records counted as jumps:\n")
+  print(as.data.frame(rec |> filter(jump) |> count(site, year, km = round(km_from_sea))))
+
+  # ---- speed ----------------------------------------------------------------------------
+  f_at <- function(y) front$front_km[front$year == y]
+  fit_years <- front |> filter(year <= 2025)
+  ols <- coef(lm(front_km ~ year, data = fit_years))[["year"]]
+  speeds <- tibble(
+    estimate = c("slow", "middle", "fast"),
+    basis = c("2019-2023 (first to fourth year)", "straight line 2019-2025", "2023-2025"),
+    km_per_year = c((f_at(2023) - f_at(2019)) / 4, ols, (f_at(2025) - f_at(2023)) / 2)
+  )
+  print(speeds)
+
+  # ---- distances to places along the way ------------------------------------------------
+  # Places: town centres from OpenStreetMap (Nominatim), snapped to the nearest river with at
+  # least min_flow m3/s, so that the snap picks the main river and not a side stream.
+  places <- tribble(
+    ~place, ~country, ~lat, ~lon, ~min_flow, ~route,
+    "Lipót (Danube)", "HU", 47.86134, 17.46162, 500, "Danube",
+    "Vienna (Danube)", "AT", 48.20835, 16.37250, 500, "Danube",
+    "Passau (Danube)", "DE", 48.57482, 13.46097, 500, "Danube",
+    "Kelheim (Main-Danube Canal)", "DE", 48.91849, 11.87228, 200, "Danube",
+    "Bamberg (canal at the Main)", "DE", 49.89160, 10.88685, 20, "Main",
+    "Frankfurt (Main)", "DE", 50.11064, 8.68209, 50, "Main",
+    "Mainz (Rhine)", "DE", 49.99952, 8.27363, 1000, "Rhine",
+    "Lobith (Rhine enters the Netherlands)", "NL", 51.86154, 6.11768, 1000, "Rhine",
+    "Rotterdam (Rhine delta)", "NL", 51.92444, 4.47775, 300, "Rhine",
+    "Strasbourg (Rhine, France)", "FR", 48.58461, 7.75071, 500, "Rhine",
+    "Metz (Moselle, France)", "FR", 49.11970, 6.17636, 50, "Moselle",
+    "Basel (Rhine)", "CH", 47.55811, 7.58783, 500, "Rhine",
+    "Lyon (Rhône, via Rhône-Rhine Canal)", "FR", 45.75781, 4.83201, 300, "Rhône",
+    "Paris (Seine, via Marne-Rhine Canal)", "FR", 48.85350, 2.34839, 100, "Seine"
+  )
+  sp <- snap(places$lon, places$lat, places$min_flow)
+  places <- places |> mutate(reach = as.character(sp[, 1]), snap_km = sp[, 2])
+  print(as.data.frame(places |> select(place, snap_km)), digits = 3)
+
+  sources <- list(
+    "Danube front 2025" = unique(rec$reach[rec$year <= 2025 & !rec$jump & rec$km_from_sea >= f_at(2025) - 150]),
+    "Lipót population" = unique(rec$reach[grepl("Lipót", rec$site)]),
+    "Passau population" = unique(rec$reach[grepl("Passau", rec$site) | (rec$jump & rec$km_from_sea > 2300)])
+  )
+  dist_tab <- bind_rows(lapply(names(sources), function(sn) {
+    d <- distances(g, v = sources[[sn]], to = places$reach, weights = E(g)$km)
+    tibble(start = sn, place = places$place, km = apply(d, 2, min))
+  }))
+  arrival <- dist_tab |>
+    tidyr::crossing(speeds |> select(estimate, km_per_year)) |>
+    mutate(years = km / km_per_year, arrival_year = 2025 + years)
+  arrival_wide <- arrival |>
+    select(start, place, km, estimate, arrival_year) |>
+    tidyr::pivot_wider(names_from = estimate, values_from = arrival_year, names_prefix = "year_") |>
+    mutate(across(starts_with("year_"), round))
+  print(as.data.frame(arrival_wide), right = FALSE)
+
+  write_csv(rec, file.path(out_dir, "danube_records_km.csv"))
+  write_csv(front, file.path(out_dir, "front_by_year.csv"))
+  write_csv(speeds, file.path(out_dir, "speeds.csv"))
+  write_csv(arrival_wide, file.path(out_dir, "arrival_times.csv"))
+  write_csv(canals |> select(canal, length_km, snap_km_a, flow_a, snap_km_b, flow_b), file.path(out_dir, "canal_links.csv"))
+  write_csv(places |> select(place, country, snap_km), file.path(out_dir, "places_snapped.csv"))
+
+  # ---- figure ---------------------------------------------------------------------------
+  col_front <- "#2166AC"
+  col_jump <- "#C46A0A"
+  kelheim_km <- rv$DIST_DN_KM[match(places$reach[grepl("Kelheim", places$place)], ids)]
+  passau_km <- rv$DIST_DN_KM[match(places$reach[grepl("Passau", places$place)], ids)]
+  png("outputs/figures/spread_natural_danube.png", width = 2600, height = 1150, res = 200)
+  layout(matrix(1:2, 1), widths = c(1, 1.15))
+  par(mar = c(4.5, 4.8, 3.5, 1), mgp = c(2.6, 0.7, 0), las = 1, cex.axis = 0.85)
+  # left: front over time
+  set.seed(1)
+  plot(NA, xlim = c(2018.5, 2040), ylim = c(0, 2700), xlab = "Year",
+       ylab = "Distance from the sea along the river (km)", bty = "l", xaxs = "i")
+  abline(h = c(passau_km, kelheim_km), col = "grey80", lty = 3)
+  text(2018.7, c(passau_km, kelheim_km), c("Passau", "Kelheim: Main-Danube Canal"),
+       adj = c(0, 1.4), cex = 0.75, col = "grey35")
+  x_jit <- rec$year + runif(nrow(rec), -0.15, 0.15)
+  points(x_jit[!rec$jump], rec$km_from_sea[!rec$jump], pch = 21, bg = col_front,
+         col = "white", cex = 1.1)
+  points(x_jit[rec$jump], rec$km_from_sea[rec$jump], pch = 24, bg = col_jump,
+         col = "white", cex = 1.2)
+  lines(front$year, front$front_km, type = "s", col = col_front, lwd = 2)
+  f25 <- f_at(2025)
+  for (i in seq_len(nrow(speeds))) {
+    v <- speeds$km_per_year[i]
+    t_end <- min(2040, 2025 + (kelheim_km - f25) / v)
+    segments(2025, f25, t_end, f25 + v * (t_end - 2025), col = col_front, lty = 2, lwd = 1.3)
+    text(t_end, f25 + v * (t_end - 2025), paste(round(v), "km/yr"), pos = 4, cex = 0.72,
+         col = "grey25", xpd = TRUE)
+  }
+  legend("bottomright", c("record, continuous spread", "record, jump (Lipót, Passau)",
+                      "front (top of the continuous chain)", "front projected at three speeds"),
+         pch = c(21, 24, NA, NA), pt.bg = c(col_front, col_jump, NA, NA), col = c("white", "white", col_front, col_front),
+         lty = c(NA, NA, 1, 2), lwd = c(NA, NA, 2, 1.3), bty = "n", cex = 0.75)
+  title("Danube invasion front", adj = 0, line = 1.2, cex.main = 1)
+  # right: arrival years
+  show_places <- c("Passau (Danube)", "Kelheim (Main-Danube Canal)", "Mainz (Rhine)",
+                   "Strasbourg (Rhine, France)", "Metz (Moselle, France)",
+                   "Lobith (Rhine enters the Netherlands)", "Rotterdam (Rhine delta)",
+                   "Lyon (Rhône, via Rhône-Rhine Canal)", "Paris (Seine, via Marne-Rhine Canal)")
+  aw <- arrival |> filter(place %in% show_places, start != "Lipót population", km > 0) |>
+    select(start, place, estimate, arrival_year) |>
+    tidyr::pivot_wider(names_from = estimate, values_from = arrival_year)
+  ord <- rev(show_places)
+  par(mar = c(4.5, 15, 3.5, 1))
+  plot(NA, xlim = c(2025, 2052), ylim = c(0.5, length(ord) + 1.6), yaxt = "n",
+       xlab = "Year of arrival by natural spread", ylab = "", bty = "l", xaxs = "i")
+  axis(2, at = seq_along(ord), labels = ord, cex.axis = 0.75, tick = FALSE)
+  abline(v = seq(2030, 2050, 5), col = "grey92")
+  for (sn in c("Danube front 2025", "Passau population")) {
+    a <- aw |> filter(start == sn)
+    yy <- match(a$place, ord) + ifelse(sn == "Danube front 2025", 0.15, -0.15)
+    cl <- if (sn == "Danube front 2025") col_front else col_jump
+    segments(pmin(a$slow, 2052), yy, a$fast, yy, col = cl, lwd = 2.5)
+    points(a$middle, yy, pch = if (sn == "Danube front 2025") 21 else 24, bg = cl, col = "white", cex = 1.2)
+  }
+  legend("topright", c("from the 2025 front (Sava, Iron Gates)", "from Passau, if it spreads like the front"),
+         pch = c(21, 24), pt.bg = c(col_front, col_jump), col = "white", lty = 1, lwd = 2.5,
+         seg.len = 1.5, bty = "n", cex = 0.75, inset = c(0, 0),
+         title = "point: middle speed; bar: fast to slow", title.cex = 0.75)
+  title("Projected arrival, natural spread only", adj = 0, line = 1.2, cex.main = 1)
+  dev.off()
+  cat("Done\n")
+})
+run_if_needed(
+  "spread_natural",
+  step_spread_natural,
+  inputs = c(
+    "data/raw/gbif_records.csv",
+    "data/raw/literature_records.csv",
+    "data/raw/canals.csv"
+  ),
+  outputs = c(
+    "data/derived/spread_natural/front_by_year.csv",
+    "data/derived/spread_natural/speeds.csv",
+    "data/derived/spread_natural/arrival_times.csv",
+    "outputs/figures/spread_natural_danube.png"
+  ),
+  params = list(gap_km = 300, max_snap_km = 10)
+)
+```
+
+```{r}
+#| label: tbl-step-5a-front
+read_csv("data/derived/spread_natural/front_by_year.csv", show_col_types = FALSE) |>
+  knitr::kable(
+    digits = 0,
+    caption = "Step 5a: Danube front by year, as distance from the sea along the river (km). Jumps (Lipót, Passau) left out."
+  )
+read_csv("data/derived/spread_natural/speeds.csv", show_col_types = FALSE) |>
+  knitr::kable(digits = 0, caption = "Step 5a: three estimates of the front speed.")
+```
+
+```{r}
+#| label: tbl-step-5a-arrival
+arrival_times <- read_csv(
+  "data/derived/spread_natural/arrival_times.csv",
+  show_col_types = FALSE
+) |>
+  filter(km > 0) |>
+  select(start, place, km, year_fast, year_middle, year_slow) |>
+  arrange(start, km)
+write_csv(arrival_times, "outputs/tables/spread_natural_arrival.csv")
+knitr::kable(
+  arrival_times,
+  digits = 0,
+  caption = "Step 5a: distance along rivers and canals (km) and year of arrival at the fast, middle and slow speed."
+)
+```
+
+```{r}
+#| label: fig-step-5a
+#| fig-cap: "Step 5a: the Danube invasion front over time (left) and projected arrival by natural spread (right), from the 2025 front and from the Passau population."
+show_figure("spread_natural_danube.png")
+```
+
+**Findings**
+
+- The front moved from about 50 km above the sea (2019) to 475 km (2023) and 1,279 km (2025,
+  Sava above Belgrade), passing both Iron Gates dams and their locks. Lipót and Passau lie far
+  ahead of it and are jumps.
+- Speed: 106 km per year (2019–2023), 165 (straight line 2019–2025), 402 (2023–2025). Far
+  more records were made in 2025, so the fast estimate is probably too high; the true speed is
+  likely in the lower to middle part of this range.
+- From the 2025 front, the Main-Danube Canal at Kelheim is about 1,320 km upstream: around
+  2028 to 2037. The Rhine (Mainz) follows about 2 to 6 years later, the Netherlands (Lobith)
+  and France (Strasbourg, Metz) around 2030 to 2046.
+- The Passau population changes this most: Kelheim is only 192 km upstream. If it spread like
+  the lower Danube front, it would reach the canal within one to two years, the Rhine around
+  2027 to 2032 and the Netherlands around 2028 to 2036. But Bláha et al. 2025 caught none in
+  the Danube itself near Passau, so it may not be spreading yet.
+- Limits: a constant speed in both directions; colder water, faster flow and many more dams in
+  the upper Danube (and the canal's 16 locks up to 406 m) may slow it; downstream drift down
+  the Main and Rhine may be faster. The Ruse record (about 500 river km, October 2023) is only
+  known from a social media report cited by Kutsarov et al. 2025 and is not used.
+
 # Open questions and next steps
 
-- **Spread (step 5, not started).** The steps above ask where the species *could* live. How
-  it gets there is a separate question: natural spread along rivers and canals, and jumps
-  made by people (harbours and shipping, pet trade, bait, aquaculture). The Danube front moved
-  roughly 150 to 250 km per year from 2019 to 2025 (rough, from our dated records; detection
-  effort inflates the 2025 jump), and Passau and Lipót lie far ahead of it, so they are jumps.
-  Kelheim, where the Main-Danube Canal starts, is about 185 km above Passau.
+- **Spread (rest of step 5).** Step 5a covers natural spread from the Danube. Still to do:
+  (b) jumps by people (harbours and shipping, pet trade, bait, aquaculture), calibrated with
+  the known jumps (Passau, Lipót, Guadalquivir, California, and the Smolensk, Kursk and Brest
+  records in the Dnieper and Bug basins); (c) arrival times of other Danube species in the
+  Rhine after the Main-Danube Canal opened in 1992; the central corridor (Dnieper–Bug canal,
+  Vistula, Oder, Elbe, Mittelland Canal), which Brest lies on; and joining spread with
+  suitability.
 - **Water temperature.** A correction fitted with both GRQA and Taiwan, or per region; open
   national data from Japan and Korea, if available.
 - **Records.** Confirm the Guadalquivir coordinate with the authors; request a GBIF download

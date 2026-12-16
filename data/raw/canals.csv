@@ -1,0 +1,4 @@
+canal,end_a,lat_a,lon_a,min_flow_a,end_b,lat_b,lon_b,min_flow_b,length_km,opened,source,note
+Main-Danube Canal,Kelheim (Danube),48.91849,11.87228,200,Bamberg (Main/Regnitz),49.89160,10.88685,20,171,1992,"Wikipedia, Rhine-Main-Danube Canal (accessed 2026-12-16)","16 locks, summit 406 m. End points are town centres from OpenStreetMap, snapped to the nearest river with at least min_flow m3/s."
+Rhone-Rhine Canal,Niffer (Rhine),47.71294,7.50825,500,Saint-Symphorien-sur-Saone (Saone),47.10192,5.30377,100,237,1833,"Wikipedia, Rhone-Rhine Canal (accessed 2026-12-16)","112 locks, little commercial traffic. Completion year 1833 (infobox); the same page also says 1834."
+Marne-Rhine Canal,Strasbourg (Rhine),48.58461,7.75071,500,Vitry-le-Francois (Marne),48.72617,4.58515,10,313,1853,"Wikipedia, Marne-Rhine Canal (accessed 2026-12-16)",Opened 1853 (construction from 1838).

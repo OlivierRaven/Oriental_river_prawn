@@ -55,6 +55,7 @@ This project follows the [Open Research Workflow](https://olivierraven.github.io
 | `water_temperature_correction` | Statistical correction of DynQual temperature (sensitivity test) |
 | `taiwan_temperature_check` | DynQual water temperature against Taiwan's river monitoring |
 | `future_projection` | Step 4: future suitability, 5 climate models × 3 scenarios × 4 periods |
+| `spread_natural` | Step 5a: speed of the Danube invasion front and arrival times by natural spread along rivers and canals |
 
 ### Raw data (`data/raw/`)
 
@@ -62,6 +63,7 @@ This project follows the [Open Research Workflow](https://olivierraven.github.io
 |---|---|
 | `gbif_records.csv` | GBIF occurrences of *M. nipponense*, downloaded through the API by `analysis.qmd` (a citable GBIF download DOI is still to be requested) |
 | `literature_records.csv` | Sites typed over from papers; each row names its source (see `references.bib`). Corrections are explained in the `note` column |
+| `canals.csv` | Canals that link river basins (length, end points, year opened, source), added to the HydroRIVERS network in step 5a |
 | `nekrasova2024_inputs/` | GBIF download used by Nekrasova et al. 2024 (https://doi.org/10.15468/dl.a2af8h) and USGS NAS records |
 | `taiwan_wqx_p_01_water_temperature.csv`, `WQX_P_01_Resource.zip` | Taiwan Ministry of Environment, river water quality monitoring (dataset WQX_P_01), Open Government Data License Taiwan |
 
