@@ -1,0 +1,19 @@
+model,variable,auc_drop
+Water (step 2),water_temp_coldest,0.3204664609053498
+Water (step 2),water_temp_mean,0.2506699588477367
+Water (step 2),sea_km,0.09062304526748977
+Water (step 2),log_flow,0.06144032921810705
+Water (step 2),water_temp_warmest,0.01914897119341563
+Water (step 2),flow_range,0.005126748971193473
+WorldClim (step 1),bio3,0.12063358490566034
+WorldClim (step 1),bio10,0.07580528301886791
+WorldClim (step 1),bio15,0.02060339622641505
+WorldClim (step 1),prec6,0.01669433962264144
+WorldClim (step 1),bio4,0.013645283018867915
+WorldClim (step 1),elev,0.012273584905660329
+WorldClim (step 1),tmin1,0.008279999999999954
+WorldClim (step 1),bio17,0.006129811320754741
+WorldClim (step 1),prec4,0.006088679245283002
+WorldClim (step 1),bio12,0.0034354716981132016
+WorldClim (step 1),bio1,0.0034324528301886703
+WorldClim (step 1),bio11,0

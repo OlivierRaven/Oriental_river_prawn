@@ -1,0 +1,48 @@
+model,test,part,n_test,auc,share_above,background_above
+both,native only,introduced records used in step 1,43,0.8447313953488372,0.18604651162790697,0.0485
+both,new records,all,86,0.9520563953488372,0.43023255813953487,0.0202
+both,new records,without California,69,0.9596992753623188,0.4927536231884058,0.0202
+both,"new records, native-only model",all,86,0.8301633720930233,0.046511627906976744,0.0485
+both,random folds,mean of folds,243,0.9854715083333333,0.8926666666666667,0.022269999999999998
+both,region left out,"Caspian, Middle East, Central Asia",10,0.69839,0,0.019
+both,region left out,China and south-east Asia,49,0.9087591836734694,0.4897959183673469,0.0146
+both,region left out,Europe and Black Sea,23,0.8869630434782608,0,0.0247
+both,region left out,Japan,26,0.9941461538461539,0.9615384615384616,0.0214
+both,region left out,Korea,66,0.9799477272727273,0.8787878787878788,0.0414
+both,region left out,Taiwan,60,0.9804433333333333,0.9833333333333333,0.0514
+both,region left out,USA,9,0.9766444444444444,0.5555555555555556,0.0231
+climate,native only,introduced records used in step 1,43,0.8147546511627907,0.20930232558139536,0.057
+climate,new records,all,86,0.9466122093023256,0.3953488372093023,0.0278
+climate,new records,without California,69,0.9531717391304347,0.4927536231884058,0.0278
+climate,"new records, native-only model",all,86,0.857225,0.023255813953488372,0.057
+climate,random folds,mean of folds,243,0.9835870416666667,0.93,0.03839
+climate,region left out,"Caspian, Middle East, Central Asia",10,0.63188,0,0.0443
+climate,region left out,China and south-east Asia,49,0.9430673469387755,0.4897959183673469,0.0179
+climate,region left out,Europe and Black Sea,23,0.8821152173913044,0,0.0383
+climate,region left out,Japan,26,0.9914384615384615,0.9615384615384616,0.0463
+climate,region left out,Korea,66,0.9602583333333333,0.48484848484848486,0.0322
+climate,region left out,Taiwan,60,0.9679066666666667,0.7,0.0286
+climate,region left out,USA,9,0.9597222222222223,0,0.0198
+water,native only,introduced records used in step 1,43,0.8619011627906977,0.5813953488372093,0.0494
+water,new records,all,86,0.9469563953488372,0.5813953488372093,0.054
+water,new records,without California,69,0.9435210144927536,0.5362318840579711,0.054
+water,"new records, native-only model",all,86,0.9300470930232558,0.5348837209302325,0.0494
+water,random folds,mean of folds,218,0.9695036574074074,0.8896296296296297,0.05575555555555556
+water,region left out,"Caspian, Middle East, Central Asia",10,0.57866,0,0.0652
+water,region left out,Europe and Black Sea,23,0.9411760869565218,0.6521739130434783,0.0522
+water,region left out,Japan,26,0.9767076923076923,0.9615384615384616,0.0613
+water,region left out,Korea,66,0.9811401515151515,0.9545454545454546,0.0577
+water,region left out,Taiwan,60,0.928615,0.2833333333333333,0.046
+water,region left out,USA,9,0.9906666666666667,1,0.0582
+water_corrected,native only,introduced records used in step 1,43,0.9081639534883721,0.6976744186046512,0.0728
+water_corrected,new records,all,86,0.9475633720930232,0.6627906976744186,0.0586
+water_corrected,new records,without California,69,0.9455644927536232,0.6376811594202898,0.0586
+water_corrected,"new records, native-only model",all,86,0.9254901162790697,0.5930232558139535,0.0728
+water_corrected,random folds,mean of folds,243,0.971945325,0.8966666666666667,0.06189
+water_corrected,region left out,"Caspian, Middle East, Central Asia",10,0.74325,0.1,0.0626
+water_corrected,region left out,China and south-east Asia,49,0.9159306122448979,0.6530612244897959,0.0665
+water_corrected,region left out,Europe and Black Sea,23,0.9457978260869565,0.7391304347826086,0.0646
+water_corrected,region left out,Japan,26,0.9865769230769231,0.9615384615384616,0.0596
+water_corrected,region left out,Korea,66,0.9846810606060606,1,0.0749
+water_corrected,region left out,Taiwan,60,0.9369216666666667,0.43333333333333335,0.051
+water_corrected,region left out,USA,9,0.9898,1,0.0592

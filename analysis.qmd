@@ -1,0 +1,710 @@
+---
+title: "Oriental river prawn: analysis record"
+subtitle: "Records of *Macrobrachium nipponense*, the rivers they sit in, and models of where the species could live"
+date: today
+format:
+  html:
+    page-layout: full
+    embed-resources: true
+    code-fold: true
+execute:
+  warning: false
+  message: false
+bibliography: references/references.bib
+---
+
+```{r}
+#| label: setup
+library(sf)
+library(dplyr)
+library(readr)
+library(leaflet)
+library(httr2)
+
+# ---- Settings you may want to change ---------------------------------------
+
+# Download the GBIF records again? FALSE reuses data/raw/gbif_records.csv.
+refresh_gbif <- FALSE
+
+# Points less precise than this are drawn, but do not colour a watershed.
+max_uncertainty_m <- 10000
+
+# Points just outside the coastline are moved to a watershed within this distance.
+snap_distance_m <- 5000
+
+# Native range follows Cai & Ng (2002), as cited by Kutsarov et al. (2025).
+# Hong Kong and Macao are counted with China.
+native_countries    <- c("CN", "HK", "MO", "TW", "JP", "KR", "KP", "VN", "MM")
+uncertain_countries <- c("IN", "TH")   # status not settled in the papers read so far
+
+# Mined from GenBank: these sit on the centre of a country, not on a sampling site.
+country_centre_records <- c(
+  "2249500416", "2249369904",   # Iran
+  "2249502018",                 # Iraq
+  "2249369799", "2249371225"    # Japan
+)
+
+# HydroBASINS cuts some river deltas off from their river. Each row joins the
+# delta area at the first point to the river basin at the second point.
+delta_links <- tibble::tribble(
+  ~delta,                          ~lat,    ~lon,   ~river_lat, ~river_lon,
+  "Volga, Astrakhan",              46.344,  48.075, 47.95,      46.20,
+  "Danube, Sfantu Gheorghe arm",   45.153,  29.239, 44.14,      27.03,
+  "Danube, Chilia arm",            45.3929, 29.6124, 44.14,     27.03
+)
+
+# Clearer names than the river segment names in Natural Earth.
+rename_rivers <- c(
+  "Syr Dar" = "Syr Darya", "Nanpan" = "Pearl (Xi)", "Fuchun" = "Qiantang",
+  "Zhang" = "Hai", "Euphrates" = "Tigris\u2013Euphrates",
+  "Sacramento" = "Sacramento\u2013San Joaquin", "Ganges" = "Ganges\u2013Brahmaputra"
+)
+
+# Smallest river drawn in a basin, as upstream area in km2.
+min_upstream <- function(basin_km2) pmin(1000, pmax(10, basin_km2 * 0.01))
+
+range_colours <- c(introduced = "#eb6834", native = "#4a3aa7", uncertain = "#6b6b67")
+river_colour  <- "#2a78d6"
+
+# Large downloads are kept on the external disk, not on the computer.
+data_disk <- "/Volumes/Disk_OR/Freshwater_Invasion_Risk_data"
+if (!dir.exists(data_disk)) stop("Plug in the external disk Disk_OR: ", data_disk)
+cache <- file.path(data_disk, "river_prawn_cache")
+dir.create(cache, showWarnings = FALSE)
+dir.create("data", showWarnings = FALSE)
+options(timeout = 3600)
+
+sf_use_s2(FALSE)   # HydroSHEDS polygons are built for planar geometry
+```
+
+## Records
+
+```{r}
+#| label: gbif-records
+# All GBIF records with coordinates, 300 per request.
+get_gbif <- function(taxon_key) {
+  pages <- list()
+  offset <- 0
+  repeat {
+    page <- request("https://api.gbif.org/v1/occurrence/search") |>
+      req_url_query(taxonKey = taxon_key, hasCoordinate = "true",
+                    limit = 300, offset = offset) |>
+      req_retry(max_tries = 4) |>
+      req_perform() |>
+      resp_body_json()
+    pages[[length(pages) + 1]] <- page$results
+    if (page$endOfRecords) break
+    offset <- offset + 300
+  }
+  value <- function(record, field) {
+    x <- record[[field]]
+    if (is.null(x)) NA_character_ else as.character(x)
+  }
+  fields <- c("key", "datasetKey", "datasetName", "countryCode",
+              "decimalLatitude", "decimalLongitude",
+              "coordinateUncertaintyInMeters", "year", "eventDate", "locality",
+              "stateProvince",
+              "basisOfRecord", "occurrenceStatus", "license")
+  records <- unlist(pages, recursive = FALSE)
+  out <- lapply(fields, \(f) vapply(records, value, character(1), field = f))
+  names(out) <- fields
+  as_tibble(out) |> mutate(downloaded = as.character(Sys.Date()))
+}
+
+gbif_file <- "data/raw/gbif_records.csv"
+if (refresh_gbif || !file.exists(gbif_file)) {
+  write_csv(get_gbif(2224515), gbif_file)   # 2224515 = Macrobrachium nipponense
+}
+gbif_raw <- read_csv(gbif_file, col_types = cols(.default = "c"))
+
+gbif <- gbif_raw |>
+  mutate(
+    latitude      = as.numeric(decimalLatitude),
+    longitude     = as.numeric(decimalLongitude),
+    uncertainty_m = as.numeric(coordinateUncertaintyInMeters),
+    year          = as.integer(year),
+    # One museum record from Yokohama has no country in GBIF.
+    country       = if_else(countryCode == "ZZ" & latitude > 30, "JP", countryCode)
+  ) |>
+  filter(
+    !occurrenceStatus %in% c("ABSENT", "NOT_DETECTED"),   # looked for, not found
+    !(latitude == 0 & longitude == 0),
+    !key %in% country_centre_records
+  ) |>
+  mutate(
+    # One decimal or less is about 11 km: too coarse to pick a watershed.
+    coarse  = round(latitude, 1) == latitude & round(longitude, 1) == longitude,
+    precise = !coarse & (is.na(uncertainty_m) | uncertainty_m <= max_uncertainty_m)
+  ) |>
+  transmute(
+    site = coalesce(locality, stateProvince, "Locality not given"), country, latitude, longitude,
+    year, when = coalesce(eventDate, as.character(year)), precise,
+    origin = "GBIF",
+    source = coalesce(datasetName, "GBIF dataset"),
+    link   = paste0("https://www.gbif.org/occurrence/", key),
+    note   = case_when(
+      !precise & coarse ~ "Coordinates rounded to 0.1 degree or coarser",
+      !precise ~ paste0("Location uncertain by ", round(uncertainty_m / 1000), " km")
+    )
+  )
+```
+
+```{r}
+#| label: literature-records
+# Sites typed over from the papers. Add new ones as rows in this file.
+literature <- read_csv("data/raw/literature_records.csv",
+                       col_types = cols(.default = "c", latitude = "d",
+                                        longitude = "d", year = "i",
+                                        basin_latitude = "d", basin_longitude = "d")) |>
+  transmute(
+    site, country, latitude, longitude, year,
+    when = coalesce(period, "Date not given"),
+    # "coarse" sites are drawn, but are too uncertain to pick a watershed.
+    precise = precision != "coarse",
+    origin = "Literature", source,
+    link = paste0("https://doi.org/", doi),
+    # Only filled in when the published coordinate does not fall in its own basin.
+    basin_latitude, basin_longitude,
+    note = case_when(
+      identification == "reported" ~ note,
+      identification != "confirmed" ~ paste0("Identified as ", identification, ". ", note),
+      TRUE ~ note
+    )
+  )
+
+records <- bind_rows(gbif, literature) |>
+  mutate(
+    status = case_when(
+      country %in% native_countries    ~ "native",
+      country %in% uncertain_countries ~ "uncertain",
+      TRUE                             ~ "introduced"
+    ),
+    record_id = row_number()
+  ) |>
+  st_as_sf(coords = c("longitude", "latitude"), crs = 4326, remove = FALSE)
+```
+
+## Watersheds
+
+Each record is placed in its local sub-watershed. All sub-watersheds that drain to the same outlet are then joined into one river basin.
+
+```{r}
+#| label: hydro-helpers
+# Download a zip once, unpack it, and return the path to its shapefile.
+get_shapefile <- function(url) {
+  zip <- file.path(cache, basename(url))
+  dir <- sub("\\.zip$", "", zip)
+  if (!dir.exists(dir)) {
+    if (!file.exists(zip)) {
+      part <- paste0(zip, ".part")
+      download.file(url, part, mode = "wb", quiet = TRUE)
+      file.rename(part, zip)
+    }
+    unzip(zip, exdir = dir)
+  }
+  list.files(dir, "\\.shp$", recursive = TRUE, full.names = TRUE)[1]
+}
+
+hydrosheds <- "https://data.hydrosheds.org/file/"
+basin_url <- function(region, level) {
+  paste0(hydrosheds, "hydrobasins/standard/hybas_", region, "_lev", level, "_v1c.zip")
+}
+river_url <- function(region) {
+  paste0(hydrosheds, "HydroRIVERS/HydroRIVERS_v10_", region, "_shp.zip")
+}
+
+# Row number of the polygon each point falls in, or the nearest one if it is close.
+match_polygon <- function(points, polygons, snap_m) {
+  hit <- vapply(st_intersects(points, polygons), \(i) if (length(i)) i[1] else NA_integer_,
+                integer(1))
+  for (i in which(is.na(hit))) {
+    half   <- snap_m / 111000 / cos(points$latitude[i] * pi / 180)
+    box    <- st_bbox(points[i, ]) + c(-half, -half, half, half)
+    nearby <- st_intersects(st_as_sfc(box), polygons)[[1]]
+    if (length(nearby)) {
+      dist <- as.numeric(st_distance(points[i, ], polygons[nearby, ]))
+      if (min(dist) <= snap_m) hit[i] <- nearby[which.min(dist)]
+    }
+  }
+  hit
+}
+```
+
+```{r}
+#| label: watersheds
+# Major watersheds of the whole world, also used to find which regions we need.
+regions <- c("eu", "as", "si", "au", "af", "na", "sa", "ar", "gr")
+world_basins <- lapply(regions, \(r) {
+  st_read(get_shapefile(basin_url(r, "03")), quiet = TRUE) |>
+    transmute(region = r)
+}) |>
+  bind_rows()
+
+# Points used to choose the watershed: the site itself, unless the file says otherwise.
+precise <- filter(records, precise) |>
+  mutate(latitude  = coalesce(basin_latitude, latitude),
+         longitude = coalesce(basin_longitude, longitude)) |>
+  st_drop_geometry() |>
+  st_as_sf(coords = c("longitude", "latitude"), crs = 4326, remove = FALSE)
+precise$region <- world_basins$region[match_polygon(precise, world_basins, snap_distance_m)]
+used_regions <- sort(unique(na.omit(precise$region)))
+
+# Detailed sub-watersheds for the regions with records.
+# MAIN_BAS is shared by all sub-watersheds that drain to the same outlet.
+sub_basins <- lapply(used_regions, \(r) {
+  st_read(get_shapefile(basin_url(r, "08")), quiet = TRUE) |>
+    select(HYBAS_ID, MAIN_BAS, SUB_AREA)
+}) |>
+  bind_rows()
+
+# Join the deltas to their rivers.
+basin_at <- function(lat, lon) {
+  point <- st_as_sf(tibble(latitude = lat, longitude = lon),
+                    coords = c("longitude", "latitude"), crs = 4326, remove = FALSE)
+  sub_basins$MAIN_BAS[match_polygon(point, sub_basins, snap_distance_m)]
+}
+delta_id <- basin_at(delta_links$lat, delta_links$lon)
+river_id <- basin_at(delta_links$river_lat, delta_links$river_lon)
+for (i in which(!is.na(delta_id) & !is.na(river_id))) {
+  sub_basins$MAIN_BAS[sub_basins$MAIN_BAS == delta_id[i]] <- river_id[i]
+}
+
+hit <- match_polygon(precise, sub_basins, snap_distance_m)
+precise$HYBAS_ID <- sub_basins$HYBAS_ID[hit]
+precise$MAIN_BAS <- sub_basins$MAIN_BAS[hit]
+matched <- st_drop_geometry(precise) |> filter(!is.na(MAIN_BAS))
+
+summarise_records <- function(data) {
+  summarise(
+    data,
+    # A basin counts as native as soon as it holds a record from the native range.
+    status = case_when(any(status == "native") ~ "native",
+                       any(status == "introduced") ~ "introduced",
+                       TRUE ~ "uncertain"),
+    n_records = n(),
+    place = first(site[site != "Locality not given"], default = "place not given"),
+    countries = paste(sort(unique(country)), collapse = ", "),
+    first_year = if (all(is.na(year))) NA_integer_ else min(year, na.rm = TRUE),
+    .groups = "drop"
+  )
+}
+
+# Whole river basins.
+basins <- sub_basins |>
+  filter(MAIN_BAS %in% matched$MAIN_BAS) |>
+  st_make_valid() |>
+  group_by(MAIN_BAS) |>
+  summarise(area_km2 = sum(SUB_AREA), .groups = "drop") |>
+  left_join(matched |> group_by(MAIN_BAS) |> summarise_records(), by = "MAIN_BAS")
+
+# Only the sub-watersheds where the prawn was actually recorded.
+occupied <- sub_basins |>
+  inner_join(matched |> group_by(HYBAS_ID) |> summarise_records(), by = "HYBAS_ID")
+```
+
+```{r}
+#| label: basin-names
+# HydroBASINS has no names, so use the longest named river inside each basin.
+named_rivers <- st_read(get_shapefile(
+  "https://naciscdn.org/naturalearth/10m/physical/ne_10m_rivers_lake_centerlines.zip"),
+  quiet = TRUE) |>
+  transmute(river = coalesce(name_en, name)) |>
+  filter(!is.na(river))
+
+basin_names <- st_intersection(named_rivers, select(basins, MAIN_BAS)) |>
+  mutate(km = as.numeric(st_length(geometry)) / 1000) |>
+  st_drop_geometry() |>
+  group_by(MAIN_BAS, river) |>
+  summarise(km = sum(km), .groups = "drop_last") |>
+  slice_max(km, n = 1, with_ties = FALSE) |>
+  ungroup() |>
+  filter(km > 10) |>
+  select(MAIN_BAS, river)
+
+basins <- left_join(basins, basin_names, by = "MAIN_BAS") |>
+  mutate(
+    river = coalesce(unname(rename_rivers[river]), river),
+    name  = if_else(is.na(river), paste0("Small basin (", place, ")"), paste(river, "basin"))
+  )
+```
+
+## River network
+
+```{r}
+#| label: rivers
+# Rivers inside the coloured basins. MAIN_RIV is shared by all reaches that are
+# connected to the same outlet. Small basins keep smaller streams than large ones.
+rivers_file <- file.path(cache, "rivers_in_basins.rds")
+rivers_key  <- list(sort(basins$MAIN_BAS), round(sum(basins$area_km2)), deparse(body(min_upstream)))
+
+get_rivers <- function(region) {
+  shp   <- get_shapefile(river_url(region))
+  layer <- st_layers(shp)$name[1]
+  st_read(shp, quiet = TRUE, query = paste0(
+    "SELECT MAIN_RIV, LENGTH_KM, UPLAND_SKM FROM \"", layer, "\" WHERE UPLAND_SKM >= 10"))
+}
+
+rivers <- if (file.exists(rivers_file)) readRDS(rivers_file)
+if (is.null(rivers) || !identical(attr(rivers, "key"), rivers_key)) {
+  rivers <- lapply(used_regions, \(r) {
+    reaches <- get_rivers(r)
+    middle  <- suppressWarnings(st_point_on_surface(st_geometry(reaches)))
+    inside  <- st_intersects(middle, basins)
+    reaches$row <- vapply(inside, \(i) if (length(i)) i[1] else NA_integer_, integer(1))
+    reaches |>
+      filter(!is.na(row)) |>
+      mutate(MAIN_BAS = basins$MAIN_BAS[row], area = basins$area_km2[row]) |>
+      filter(UPLAND_SKM >= min_upstream(area))
+  }) |>
+    bind_rows() |>
+    mutate(size = cut(UPLAND_SKM, c(0, 10000, 100000, Inf),
+                      labels = c("small", "medium", "large"), right = FALSE)) |>
+    group_by(MAIN_BAS, MAIN_RIV, size) |>
+    summarise(km = sum(LENGTH_KM), .groups = "drop")
+  attr(rivers, "key") <- rivers_key
+  saveRDS(rivers, rivers_file)
+}
+```
+
+## Map
+
+```{r}
+#| label: map-data
+# Lighter outlines, so the map stays quick in the browser.
+simplify <- function(x, tolerance) {
+  suppressWarnings(st_simplify(x, dTolerance = tolerance, preserveTopology = TRUE))
+}
+esc <- htmltools::htmlEscape
+
+basins_web <- simplify(basins, 0.01) |>
+  arrange(desc(area_km2)) |>
+  mutate(popup = paste0(
+    "<b>", esc(name), "</b><br>Range: ", status,
+    "<br>Area: ", format(round(area_km2), big.mark = ",", trim = TRUE), " km²",
+    "<br>Records: ", n_records, "<br>Countries with records: ", countries,
+    "<br>Earliest dated record: ", coalesce(as.character(first_year), "unknown")
+  ))
+
+occupied_web <- simplify(occupied, 0.005) |>
+  mutate(popup = paste0(
+    "<b>Sub-watershed with records</b><br>Range: ", status,
+    "<br>Area: ", format(round(SUB_AREA), big.mark = ",", trim = TRUE), " km²",
+    "<br>Records: ", n_records,
+    "<br>Earliest dated record: ", coalesce(as.character(first_year), "unknown")
+  ))
+
+rivers_web <- simplify(rivers, 0.005)
+# Outlines of the world's major watersheds, without the many tiny islands.
+world_web <- st_cast(st_geometry(world_basins), "POLYGON", warn = FALSE)
+world_web <- simplify(world_web[as.numeric(st_area(world_web)) > 1e9], 0.05)
+
+# Records at the same spot are drawn once, with the number of records in the popup.
+points_web <- records |>
+  st_drop_geometry() |>
+  arrange(desc(year)) |>
+  mutate(link = paste0("<a href='", link, "' target='_blank'>", esc(source), "</a>")) |>
+  group_by(latitude = round(latitude, 4), longitude = round(longitude, 4),
+           origin, precise, status) |>
+  summarise(
+    n = n(), first_year = suppressWarnings(min(year, na.rm = TRUE)),
+    # Papers that report the same spot are all listed.
+    link = if (first(origin) == "Literature") paste(unique(link), collapse = ", ") else first(link),
+    across(c(site, country, year, when, note), first),
+    .groups = "drop") |>
+  mutate(popup = paste0(
+    "<b>", esc(site), "</b> (", coalesce(country, "?"), ")",
+    "<br>Range: ", status, "<br>Date: ", esc(when),
+    if_else(n > 1, paste0(" (latest of ", n, " records here",
+                          if_else(is.finite(first_year) & first_year < year,
+                                  paste0(", earliest ", first_year), "", missing = ""), ")"), ""),
+    "<br>Source: ", link,
+    if_else(is.na(note), "", paste0("<br><i>", esc(note), "</i>"))
+  ))
+```
+
+```{r}
+#| label: fig-map
+#| fig-cap: "Records of *Macrobrachium nipponense* and the river basins they fall in. Light colour: the whole connected river basin. Darker colour: the sub-watershed with a record."
+#| column: screen-inset
+#| out-width: 100%
+#| fig-height: 8
+colour <- function(status) unname(range_colours[status])
+groups <- list(
+  basins = "Whole river basins", occupied = "Sub-watersheds with records",
+  rivers = "Connected rivers in these basins", gbif = "Records: GBIF",
+  lit = "Records: literature", vague = "Records: imprecise location",
+  water = "All waterways worldwide", world = "Major watersheds worldwide"
+)
+
+map <- leaflet(options = leafletOptions(preferCanvas = TRUE, minZoom = 2,
+                                        worldCopyJump = TRUE)) |>
+  # A background without labels: the waterway layer already has the names.
+  addProviderTiles(providers$Esri.WorldTerrain, group = "Light map",
+                   options = providerTileOptions(maxNativeZoom = 9, maxZoom = 18)) |>
+  addProviderTiles(providers$Esri.WorldImagery, group = "Satellite") |>
+  addTiles(
+    "https://tiles.arcgis.com/tiles/P3ePLMYs2RVChkJx/arcgis/rest/services/Esri_Hydro_Reference_Overlay/MapServer/tile/{z}/{y}/{x}",
+    group = groups$water, attribution = "Waterways: Esri Hydro Reference Overlay",
+    # Outside the US these tiles stop at zoom 10, so enlarge them beyond that.
+    options = tileOptions(maxNativeZoom = 10, maxZoom = 18, zIndex = 5)) |>
+  addPolygons(data = world_web, group = groups$world, fill = FALSE,
+              color = "#8a8a84", weight = 0.7, options = pathOptions(interactive = FALSE)) |>
+  addPolygons(data = basins_web, group = groups$basins,
+              fillColor = ~colour(status), fillOpacity = 0.22,
+              color = ~colour(status), weight = 1, opacity = 0.8,
+              label = ~name, popup = ~popup,
+              highlightOptions = highlightOptions(weight = 3, fillOpacity = 0.35)) |>
+  addPolygons(data = occupied_web, group = groups$occupied,
+              fillColor = ~colour(status), fillOpacity = 0.4,
+              color = ~colour(status), weight = 0.5, popup = ~popup)
+
+# The size is passed on as className, so the script below can style rivers by zoom.
+for (s in levels(rivers_web$size)) {
+  map <- addPolylines(map, data = filter(rivers_web, size == s), group = groups$rivers,
+                      color = river_colour, weight = 1, opacity = 0.8,
+                      options = pathOptions(interactive = FALSE, className = s))
+}
+
+add_points <- function(map, data, group, radius, fill_opacity, outline) {
+  addCircleMarkers(map, data = data, lng = ~longitude, lat = ~latitude, group = group,
+                   radius = radius, stroke = TRUE, weight = 1.2, opacity = 1,
+                   color = if (is.null(outline)) ~colour(status) else outline,
+                   fillColor = ~colour(status), fillOpacity = fill_opacity,
+                   popup = ~popup, label = ~site)
+}
+
+map <- map |>
+  add_points(filter(points_web, !precise), groups$vague, 4, 0, NULL) |>
+  add_points(filter(points_web, precise, origin == "GBIF"), groups$gbif, 4, 0.95, "white") |>
+  add_points(filter(points_web, precise, origin == "Literature"), groups$lit, 6, 0.95, "black") |>
+  addLegend("bottomright", colors = c(unname(range_colours), river_colour),
+            labels = c("Introduced", "Native", "Uncertain", "Connected rivers"),
+            title = "Range", opacity = 0.9) |>
+  addLayersControl(baseGroups = c("Light map", "Satellite"), overlayGroups = unlist(groups, use.names = FALSE),
+                   options = layersControlOptions(collapsed = TRUE)) |>
+  hideGroup(c(groups$world, groups$vague)) |>
+  addScaleBar("bottomleft", options = scaleBarOptions(imperial = FALSE)) |>
+  setView(60, 35, zoom = 3) |>
+  # Show smaller rivers only when zoomed in, and keep rivers and points on top when
+  # a layer is switched off and on again.
+  htmlwidgets::onRender(sprintf("function(el, x) {
+    var map = this, order = %s, rivers = '%s';
+    var from = {small: 6, medium: 4, large: 2}, width = {small: 0.3, medium: 0.6, large: 1};
+    function styleRivers() {
+      var z = map.getZoom(), g = map.layerManager.getLayerGroup(rivers);
+      if (!g) return;
+      g.eachLayer(function(l) {
+        var size = l.options.className, steps = z - from[size];
+        l.setStyle(steps < 0 ? {opacity: 0, weight: 0}
+                             : {opacity: 0.8, weight: Math.min(4, width[size] * (1 + steps * 0.5))});
+      });
+    }
+    map.on('zoomend', styleRivers);
+    styleRivers();
+    map.on('overlayadd', function() {
+      order.forEach(function(name) {
+        var g = map.layerManager.getLayerGroup(name);
+        if (g && map.hasLayer(g)) g.eachLayer(function(l) { if (l.bringToFront) l.bringToFront(); });
+      });
+    });
+  }", jsonlite::toJSON(unlist(groups[c("world", "basins", "occupied", "rivers", "vague", "gbif", "lit")],
+                              use.names = FALSE)), groups$rivers))
+
+map$height <- 800
+htmlwidgets::prependContent(map, htmltools::tags$style(
+  ".leaflet .legend { text-align: left; } .leaflet .legend i { margin-right: 8px; }"))
+```
+
+**How to use it.** Click a point or a basin for details and the link to the source. Use the layer button at the top right to switch layers. Zoom in to see smaller waterways.
+
+## Basins with records
+
+```{r}
+#| label: basin-table
+st_drop_geometry(basins) |>
+  filter(status != "native") |>
+  arrange(status, desc(area_km2)) |>
+  transmute(Basin = name, Range = status, `Area (km²)` = round(area_km2),
+            Records = n_records, Countries = countries, `Earliest dated record` = as.character(first_year)) |>
+  knitr::kable(format.args = list(big.mark = ","))
+```
+
+## How to read this map
+
+- **A coloured basin does not mean the prawn lives in all of it.** It shows which waters are connected to a record. The darker sub-watersheds show where it was recorded.
+- **Three delta areas were joined to their river by hand**, because HydroBASINS treats them as separate basins: the Volga delta and two arms of the Danube delta. See `delta_links` in the settings.
+- **Basins are joined by natural drainage only.** Canals that link basins, such as the Rhine–Main–Danube Canal, are not part of HydroBASINS, so spread through canals is not shown.
+- **Empty areas are not proof of absence.** GBIF holds many records from Taiwan and Japan and few from China, which reflects recording effort.
+- **The earliest dated record is not always the arrival date**, because many records have no year.
+- **Native or introduced is set per country**, so prawns moved within China or Japan still count as native.
+- **Small coastal basins** may be grouped together in HydroBASINS.
+- **Some literature sites are approximate.** Where a paper gives only a name or a small map, the location comes from OpenStreetMap or was read from that map. The popup says so.
+- **The Guadalquivir basin rests on one specimen** identified from video as *M.* cf. *nipponense*. Its published coordinate lies at sea, so the basin was set from the river name.
+
+Records: `r format(nrow(gbif), big.mark = ",")` from GBIF (downloaded `r max(gbif_raw$downloaded)`) and `r nrow(literature)` from the literature [@Abbas2021; @Arakelyan2024; @Blaha2025; @Bushuiev2025; @Chen2015; @DeCarvalhoSouza2025; @DeGrave2006; @Kutsarov2025; @Lavajoo2019; @Lepekha2025; @Munjiu2023; @Nekrasova2024; @Ogasawara1979; @Salman2006; @Zhmud2022; @Zoric2026]. Basins and rivers: HydroBASINS and HydroRIVERS (HydroSHEDS). River names: Natural Earth.
+
+# Analysis steps
+
+Each step is an R script in `scripts/`. The chunk below runs a script only when its results are
+missing, or older than the script or the steps it depends on. Results are written to
+`data/derived/<step>/` and figures to `outputs/figures/`; tables meant for the manuscript go to
+`outputs/tables/`. The logbook (`CLAUDE.md`) records the decisions behind each step.
+
+```{r}
+#| label: step-runner
+# Set to TRUE to run every step again, whatever the dates (takes several hours).
+rerun_all_steps <- FALSE
+
+run_step <- function(script, outputs, depends = character(0), args = character(0)) {
+  script <- file.path("scripts", script)
+  missing_output <- !all(file.exists(outputs))
+  newest_input <- max(file.mtime(c(script, depends[file.exists(depends)])))
+  stale <- missing_output || newest_input > min(file.mtime(outputs[file.exists(outputs)]))
+  if (rerun_all_steps || stale) {
+    message("Running ", script)
+    status <- system2("Rscript", c(script, args))
+    if (status != 0) stop(script, " failed")
+  }
+  invisible(stale)
+}
+show_figure <- function(file) knitr::include_graphics(file.path("outputs/figures", file))
+dir.create("outputs/tables", recursive = TRUE, showWarnings = FALSE)
+```
+
+## River conditions at the record sites
+
+DynQual water temperature, flow and salinity (monthly means 2000–2019) and Bio-ORACLE sea
+salinity in each 10 km cell with a record.
+
+```{r}
+#| label: step-river-conditions
+run_step("river_conditions.R", "data/derived/river_conditions.csv")
+river_conditions <- read_csv("data/derived/river_conditions.csv", show_col_types = FALSE)
+river_conditions |> count(range, cell_type = .data[[names(river_conditions)[ncol(river_conditions) - 2]]]) |>
+  knitr::kable(caption = "Grid cells with records, by range and type of cell.")
+```
+
+## Step 1: recreating Nekrasova et al. (2024)
+
+The WorldClim MaxEnt model of @Nekrasova2024, recreated with their GBIF download, thinned to
+0.1° (main run) and to 0.01° (sensitivity run).
+
+```{r}
+#| label: step-1-nekrasova
+run_step("nekrasova2024_replication.R", "data/derived/nekrasova2024_replication/evaluation_summary.csv")
+run_step("nekrasova2024_replication.R", "data/derived/nekrasova2024_replication_thin0.01/evaluation_summary.csv",
+         args = "0.01")
+read_csv("data/derived/nekrasova2024_replication/evaluation_summary.csv", show_col_types = FALSE) |>
+  select(auc_train_mean, auc_test_mean, tss_test_mean, threshold_mean) |>
+  knitr::kable(digits = 3, caption = "Step 1, 0.1° thinning: cross-validated performance.")
+```
+
+```{r}
+#| label: fig-step-1
+#| fig-cap: "Step 1: recreated WorldClim model of Nekrasova et al. (2024), Europe, current climate and 2041–2060."
+show_figure("nekrasova2024_replication_europe.png")
+```
+
+## Step 2: water model
+
+The same records and method with six DynQual water variables.
+
+```{r}
+#| label: step-2-water
+run_step("river_model.R", "data/derived/river_model/evaluation_summary.csv",
+         depends = "data/derived/nekrasova2024_replication/evaluation_summary.csv")
+read_csv("data/derived/river_model/variable_importance.csv", show_col_types = FALSE) |>
+  arrange(model, desc(auc_drop)) |>
+  knitr::kable(digits = 3, caption = "Step 2: drop in AUC when each variable is shuffled.")
+```
+
+```{r}
+#| label: fig-step-2
+#| fig-cap: "Step 2: water model compared with the WorldClim model, Europe."
+show_figure("river_model_vs_worldclim_europe.png")
+```
+
+## Water temperature: DynQual against measurements
+
+```{r}
+#| label: step-temperature-checks
+run_step("water_temperature_check.R", "data/derived/water_temperature_check/agreement_by_flow.csv")
+run_step("water_temperature_correction.R", "data/derived/water_temperature_correction/coefficients.csv",
+         depends = "data/derived/water_temperature_check/agreement_by_flow.csv")
+run_step("taiwan_temperature_check.R", "data/derived/taiwan_temperature_check/summary.csv")
+temperature_check <- bind_rows(
+  read_csv("data/derived/water_temperature_check/agreement_by_flow.csv", show_col_types = FALSE) |>
+    filter(flow_class %in% c("10-100", "> 100")) |>
+    transmute(data = paste("GRQA, flow", flow_class), variable, sites = n, bias, mean_abs_error = mae),
+  read_csv("data/derived/taiwan_temperature_check/summary.csv", show_col_types = FALSE) |>
+    filter(startsWith(comparison, "A"), flow_class == "all") |>
+    transmute(data = "Taiwan MOENV 2017-2019", variable, sites = stations, bias, mean_abs_error))
+write_csv(temperature_check, "outputs/tables/water_temperature_check.csv")
+knitr::kable(temperature_check, digits = 2,
+             caption = "DynQual water temperature minus measured (°C).")
+```
+
+```{r}
+#| label: fig-temperature-checks
+#| fig-cap: "DynQual water temperature against measurements: GRQA sites worldwide (top) and Taiwan river stations (bottom)."
+#| layout-nrow: 2
+show_figure("water_temperature_check.png")
+show_figure("taiwan_temperature_check.png")
+```
+
+## Step 3: model comparison
+
+Climate, water, both together, and water with corrected temperatures, on the same records,
+background and tests.
+
+```{r}
+#| label: step-3-comparison
+run_step("model_comparison.R", c("data/derived/model_comparison/test_summary.csv",
+                                 "data/derived/model_comparison/maxnet_models.rds"),
+         depends = c("data/derived/river_model/evaluation_summary.csv",
+                     "data/derived/water_temperature_correction/coefficients.csv"))
+model_tests <- read_csv("data/derived/model_comparison/test_summary.csv", show_col_types = FALSE) |>
+  filter(test != "random folds" | part == "mean of folds") |>
+  select(test, part, n_test, model, auc) |>
+  tidyr::pivot_wider(names_from = model, values_from = auc)
+write_csv(model_tests, "outputs/tables/model_tests_auc.csv")
+knitr::kable(model_tests, digits = 3, caption = "Step 3: AUC of test records against the water background.")
+```
+
+```{r}
+#| label: fig-step-3
+#| fig-cap: "Step 3: suitability in Europe from the four models."
+show_figure("model_comparison_europe.png")
+```
+
+## Step 4: future suitability (water model)
+
+Five climate models × three scenarios × four periods, using DynQual's future runs as changes
+from 2000–2019. SSP5-8.5 is shown as an upper bound only (see logbook, 2026-12-16).
+
+```{r}
+#| label: step-4-future
+run_step("future_projection.R", "data/derived/future_projection/area_above_threshold.csv",
+         depends = "data/derived/model_comparison/maxnet_models.rds")
+future_area <- read_csv("data/derived/future_projection/area_above_threshold.csv", show_col_types = FALSE) |>
+  group_by(region, ssp, period) |>
+  summarise(median_percent = 100 * median(share_above_threshold),
+            lowest_model = 100 * min(share_above_threshold),
+            highest_model = 100 * max(share_above_threshold), .groups = "drop")
+write_csv(future_area, "outputs/tables/future_area_suitable.csv")
+future_area |> filter(period %in% c("2000_2019", "2041_2060", "2081_2100")) |>
+  knitr::kable(digits = 0, caption = "Step 4: share of water cells rated suitable (%), median and range of 5 climate models.")
+```
+
+```{r}
+#| label: fig-step-4
+#| fig-cap: "Step 4: share of water cells rated suitable over time. Lines: median of 5 climate models; bands: lowest to highest."
+show_figure("future_projection_trends.png")
+```
+
+## Software
+
+```{r}
+#| label: session-info
+sessionInfo()
+```

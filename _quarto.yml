@@ -1,0 +1,18 @@
+# Settings here apply to every .qmd file in this project by default.
+# index.qmd inherits all of this; analysis.qmd sets its own html-only format.
+project:
+  type: default
+
+format:
+  html:
+    toc: true
+    code-copy: true
+  pdf:
+    documentclass: article
+    papersize: a4
+    fontsize: 12pt
+    linestretch: 2
+    toc: false
+
+bibliography: references/references.bib
+# csl: references/your-journal.csl   # FILL IN once the target journal is chosen (https://www.zotero.org/styles)
