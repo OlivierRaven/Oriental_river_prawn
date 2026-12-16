@@ -545,27 +545,47 @@ Records: `r format(nrow(gbif), big.mark = ",")` from GBIF (downloaded `r max(gbi
 
 # Analysis steps
 
-Each step is an R script in `scripts/`. The chunk below runs a script only when its results are
-missing, or older than the script or the steps it depends on. Results are written to
-`data/derived/<step>/` and figures to `outputs/figures/`; tables meant for the manuscript go to
-`outputs/tables/`. The logbook (`CLAUDE.md`) records the decisions behind each step.
+Each step below is one code chunk. Its code is stored with `quote()` and given to
+`run_if_needed()`, which runs it only when its results are missing, or when the step's code
+(comments not counted), its settings or its input files have changed since the last run.
+Otherwise the step is skipped and the saved results are used. A stamp per step is kept in
+`data/derived/.stamps/`. Results go to `data/derived/<step>/`, figures to `outputs/figures/`,
+and tables for the manuscript to `outputs/tables/`. The logbook (`CLAUDE.md`) records the
+decisions behind each step. The large external data must be on the disk Disk_OR (see README).
 
 ```{r}
 #| label: step-runner
-# Set to TRUE to run every step again, whatever the dates (takes several hours).
+# Set to TRUE to run every step again, whatever has changed (takes several hours).
 rerun_all_steps <- FALSE
 
-run_step <- function(script, outputs, depends = character(0), args = character(0)) {
-  script <- file.path("scripts", script)
-  missing_output <- !all(file.exists(outputs))
-  newest_input <- max(file.mtime(c(script, depends[file.exists(depends)])))
-  stale <- missing_output || newest_input > min(file.mtime(outputs[file.exists(outputs)]))
-  if (rerun_all_steps || stale) {
-    message("Running ", script)
-    status <- system2("Rscript", c(script, args))
-    if (status != 0) stop(script, " failed")
+stamp_dir <- "data/derived/.stamps"
+run_if_needed <- function(step, code, inputs = character(0), outputs = character(0), params = list()) {
+  missing_inputs <- inputs[!file.exists(inputs)]
+  if (length(missing_inputs)) stop(step, ": missing input ", paste(missing_inputs, collapse = ", "))
+  dir.create(stamp_dir, recursive = TRUE, showWarnings = FALSE)
+  # fingerprint of the code, the settings and the input files
+  f <- tempfile(); on.exit(unlink(f))
+  writeLines(c(deparse(code, width.cutoff = 500L), deparse(params), unname(tools::md5sum(inputs))), f)
+  stamp <- unname(tools::md5sum(f))
+  stamp_file <- file.path(stamp_dir, step)
+  up_to_date <- all(file.exists(outputs)) && file.exists(stamp_file) &&
+    identical(readLines(stamp_file), stamp)
+  if (up_to_date && !rerun_all_steps) {
+    cat(step, ": up to date, not run\n", sep = "")
+    return(invisible(FALSE))
   }
-  invisible(stale)
+  # ANALYSIS_STAMP_ONLY=true marks existing results as current without running (first set-up only)
+  if (identical(Sys.getenv("ANALYSIS_STAMP_ONLY"), "true") && all(file.exists(outputs))) {
+    writeLines(stamp, stamp_file)
+    cat(step, ": marked as up to date\n", sep = "")
+    return(invisible(FALSE))
+  }
+  cat(step, ": running\n", sep = "")
+  env <- new.env(parent = globalenv())
+  list2env(params, env)
+  eval(code, env)
+  writeLines(stamp, stamp_file)
+  invisible(TRUE)
 }
 show_figure <- function(file) knitr::include_graphics(file.path("outputs/figures", file))
 dir.create("outputs/tables", recursive = TRUE, showWarnings = FALSE)
@@ -574,26 +594,450 @@ dir.create("outputs/tables", recursive = TRUE, showWarnings = FALSE)
 ## River conditions at the record sites
 
 DynQual water temperature, flow and salinity (monthly means 2000–2019) and Bio-ORACLE sea
-salinity in each 10 km cell with a record.
+salinity in each 10 km cell with a record. About 5 minutes.
 
 ```{r}
 #| label: step-river-conditions
-run_step("river_conditions.R", "data/derived/river_conditions.csv")
-river_conditions <- read_csv("data/derived/river_conditions.csv", show_col_types = FALSE)
-river_conditions |> count(range, cell_type = .data[[names(river_conditions)[ncol(river_conditions) - 2]]]) |>
-  knitr::kable(caption = "Grid cells with records, by range and type of cell.")
+# River temperature, flow and salinity at every site where the prawn was recorded.
+#
+# Sources:
+#   DynQual (Jones et al. 2023, 10.5194/gmd-16-4481-2023), data 10.5281/zenodo.7139222
+#   Bio-ORACLE v3.0 (Assis et al. 2024, 10.1111/geb.13813)
+
+step_river_conditions <- quote({
+suppressPackageStartupMessages({library(terra); library(dplyr); library(readr)})
+options(timeout = 7200)
+
+# ---- Settings ----
+years <- 2000:2019            # same period as the Bio-ORACLE sea layers
+max_uncertainty_m <- 5000     # half a grid cell; stricter than the map
+low_flow <- 10                # m3/s; below this, modelled temperatures are less reliable
+sea_search_km <- 50
+max_temp_gap <- 5             # degrees C; larger differences from the surrounding cells are flagged
+max_salinity <- 5             # g/l; higher river values are flagged (seawater is about 35)
+# Large data live on the external disk, not on the computer.
+data_disk <- "/Volumes/Disk_OR/Freshwater_Invasion_Risk_data"
+if (!dir.exists(data_disk)) stop("Plug in the external disk Disk_OR: ", data_disk)
+cache <- file.path(data_disk, "river_prawn_cache")
+dynqual_dir <- file.path(data_disk, "dynqual", "historical_1980_2019")
+dir.create(cache, showWarnings = FALSE)
+
+# ---- Monthly averages from DynQual ----
+dynqual_files <- tribble(
+  ~variable,     ~file,                                        ~md5,
+  "temperature", "waterTemperature_monthlyAvg_1980_2019.nc",   "7f0be67e752c90c5685aa751726fccc6",
+  "flow",        "discharge_monthlyAvg_1980_2019.nc",          "49f50226b7b6cee8783f6dece3071183",
+  "salinity",    "salinity_monthlyAvg_1980_2019.nc",           "98c104a5b0803c9880adbabab11c0ed4"
+)
+
+monthly_average <- function(variable, file, md5) {
+  out <- file.path(cache, sprintf("dynqual_%s_monthly_%d_%d.tif", variable, min(years), max(years)))
+  if (file.exists(out)) return(rast(out))
+  nc <- file.path(dynqual_dir, file)
+  if (!file.exists(nc) || tools::md5sum(nc) != md5) {
+    message("Downloading ", file)
+    url <- paste0("https://zenodo.org/api/records/7139222/files/", file, "/content")
+    status <- system2("curl", c("-sSfL", "-C", "-", "--retry", "5", "-o", shQuote(nc), url))
+    if (status != 0 || tools::md5sum(nc) != md5) stop("Download failed or incomplete: ", file)
+  }
+  message("Averaging ", variable)
+  x <- rast(nc)
+  stopifnot(nlyr(x) == 480)   # 12 months x 40 years, starting January 1980
+  keep <- rep(1980:2019, each = 12) %in% years
+  x <- tapp(x[[which(keep)]], rep(1:12, length(years)), mean, na.rm = TRUE)
+  names(x) <- month.abb
+  part <- sub("\\.tif$", "_part.tif", out)
+  writeRaster(x, part, overwrite = TRUE, gdal = "COMPRESS=DEFLATE")
+  file.rename(part, out)
+  rast(out)
+}
+dynqual <- lapply(seq_len(nrow(dynqual_files)), \(i) do.call(monthly_average, as.list(dynqual_files[i, ])))
+names(dynqual) <- dynqual_files$variable
+
+# ---- Sea surface salinity from Bio-ORACLE ----
+sea_file <- file.path(cache, "bio_oracle_sea_salinity_2000_2019.nc")
+if (!file.exists(sea_file)) {
+  part <- paste0(sea_file, ".part")
+  download.file(paste0("https://erddap.bio-oracle.org/erddap/griddap/so_baseline_2000_2019_depthsurf.nc?",
+                       "so_mean%5B0:1:1%5D%5B(5):(62)%5D%5B(-130):(155)%5D"), part, mode = "wb", quiet = TRUE)
+  file.rename(part, sea_file)
+}
+sea <- mean(rast(sea_file), na.rm = TRUE)   # two decades, 2000s and 2010s
+
+# ---- Records (same cleaning as analysis.qmd, apart from the uncertainty limit) ----
+country_centre_records <- c(
+  "2249500416", "2249369904",   # Iran
+  "2249502018",                 # Iraq
+  "2249369799", "2249371225"    # Japan
+)
+gbif <- read_csv("data/raw/gbif_records.csv", col_types = cols(.default = "c")) |>
+  transmute(key, latitude = as.numeric(decimalLatitude), longitude = as.numeric(decimalLongitude),
+            uncertainty = as.numeric(coordinateUncertaintyInMeters), year = as.integer(year),
+            country = if_else(countryCode == "ZZ" & latitude > 30, "JP", countryCode),
+            site = coalesce(locality, stateProvince), occurrenceStatus, origin = "GBIF") |>
+  filter(!occurrenceStatus %in% c("ABSENT", "NOT_DETECTED"), !(latitude == 0 & longitude == 0),
+         !key %in% country_centre_records,
+         !(round(latitude, 1) == latitude & round(longitude, 1) == longitude),
+         is.na(uncertainty) | uncertainty <= max_uncertainty_m)
+literature <- read_csv("data/raw/literature_records.csv", show_col_types = FALSE) |>
+  filter(precision != "coarse") |>
+  transmute(latitude, longitude, year, country, site, origin = source)
+
+native_countries <- c("CN", "HK", "MO", "TW", "JP", "KR", "KP", "VN", "MM")
+uncertain_countries <- c("IN", "TH")
+grid <- dynqual$flow[[1]]
+cells <- bind_rows(gbif, literature) |>
+  mutate(range = case_when(country %in% native_countries ~ "native",
+                           country %in% uncertain_countries ~ "uncertain", TRUE ~ "introduced"),
+         cell = cellFromXY(grid, cbind(longitude, latitude))) |>
+  arrange(origin == "GBIF") |>                     # names from papers first
+  group_by(cell) |>
+  summarise(site = first(na.omit(site)), country = first(country), range = first(range),
+            n_records = n(), first_year = suppressWarnings(min(year, na.rm = TRUE)),
+            record_lat = first(latitude), record_lon = first(longitude),
+            sources = paste(unique(origin), collapse = "; "), .groups = "drop") |>
+  mutate(first_year = if_else(is.finite(first_year), first_year, NA))
+
+# ---- Values at the sites ----
+quarter <- function(m, f) apply(m, 1, \(v) if (anyNA(v)) NA else f(sapply(1:12, \(i) mean(v[(i + 0:2 - 1) %% 12 + 1]))))
+month   <- function(m, f) apply(m, 1, \(v) if (anyNA(v)) NA else f(v))
+tw <- as.matrix(dynqual$temperature[cells$cell]); q <- as.matrix(dynqual$flow[cells$cell])
+s  <- as.matrix(dynqual$salinity[cells$cell]) / 1000                       # mg/l to g/l
+
+# Largest river within one grid cell: shows sites that lie just beside the main river.
+flow_mean <- mean(dynqual$flow)
+around <- adjacent(grid, cells$cell, directions = "queen", include = TRUE)
+flow_around <- matrix(flow_mean[as.vector(around)][, 1], nrow = nrow(around))
+largest <- apply(flow_around, 1, \(v) if (all(is.na(v))) NA else max(v, na.rm = TRUE))
+
+# Temperature of the surrounding 5 x 5 cells. In some lake and coastal cells the model is
+# stuck near freezing, which shows up as a large difference from the surroundings.
+temp_mean_map <- mean(dynqual$temperature)
+temp_around <- adjacent(grid, cells$cell, directions = matrix(c(rep(1, 12), 0, rep(1, 12)), 5))
+temp_around <- matrix(temp_mean_map[as.vector(temp_around)][, 1], nrow = nrow(temp_around))
+temp_around <- apply(temp_around, 1, median, na.rm = TRUE)
+
+nearest_sea <- function(lon, lat) {
+  dlat <- sea_search_km / 111; dlon <- dlat / cos(lat * pi / 180)
+  e <- ext(lon - dlon, lon + dlon, lat - dlat, lat + dlat)
+  if (is.null(intersect(e, ext(sea)))) return(c(NA, NA))
+  p <- as.data.frame(crop(sea, e, snap = "out"), xy = TRUE, na.rm = TRUE)
+  if (nrow(p) == 0) return(c(NA, NA))
+  km <- distance(cbind(lon, lat), as.matrix(p[, 1:2]), lonlat = TRUE)[1, ] / 1000
+  i <- which.min(km)
+  if (km[i] > sea_search_km) c(NA, NA) else c(km[i], p[i, 3])
+}
+sea_values <- t(mapply(nearest_sea, cells$record_lon, cells$record_lat))
+
+result <- cells |>
+  mutate(
+    temp_mean = rowMeans(tw), temp_coldest_month = month(tw, min), temp_warmest_month = month(tw, max),
+    temp_coldest_quarter = quarter(tw, min), temp_warmest_quarter = quarter(tw, max),
+    flow_mean = rowMeans(q), flow_lowest_month = month(q, min), flow_highest_month = month(q, max),
+    salinity_mean = rowMeans(s), salinity_highest_month = month(s, max),
+    largest_flow_nearby = largest,
+    sea_distance_km = sea_values[, 1], sea_salinity = sea_values[, 2],
+    river_data = case_when(
+      is.na(temp_mean) | is.na(flow_mean) ~ "no data",
+      flow_mean >= low_flow ~ "river",
+      largest_flow_nearby >= low_flow ~ "small water beside a river",
+      TRUE ~ "small water"
+    ),
+    temp_gap = temp_mean - temp_around,
+    temp_check = case_when(is.na(temp_mean) ~ "no data",
+                           abs(temp_gap) > max_temp_gap ~ "differs from surroundings",
+                           TRUE ~ "ok"),
+    salinity_check = case_when(is.na(salinity_mean) ~ "no data",
+                               salinity_mean > 35 ~ "impossible",
+                               salinity_mean > max_salinity ~ "suspicious",
+                               TRUE ~ "not flagged")
+  ) |>
+  mutate(across(where(is.double), \(x) signif(x, 5)), record_lat = cells$record_lat, record_lon = cells$record_lon) |>
+  arrange(range, country, desc(n_records))
+dir.create("data/derived", recursive = TRUE, showWarnings = FALSE)
+write_csv(result, "data/derived/river_conditions.csv", na = "")
+print(count(result, range, river_data))
+print(count(result, range, temp_check))
+print(count(result, range, salinity_check))
+})
+run_if_needed("river_conditions",
+              step_river_conditions,
+              inputs = c("data/raw/gbif_records.csv",
+                       "data/raw/literature_records.csv"),
+              outputs = c("data/derived/river_conditions.csv"))
+```
+
+```{r}
+#| label: tbl-river-conditions
+read_csv("data/derived/river_conditions.csv", show_col_types = FALSE) |>
+  count(range, river_data) |>
+  knitr::kable(caption = "Grid cells with records, by range and by what DynQual describes in the cell.")
 ```
 
 ## Step 1: recreating Nekrasova et al. (2024)
 
-The WorldClim MaxEnt model of @Nekrasova2024, recreated with their GBIF download, thinned to
-0.1° (main run) and to 0.01° (sensitivity run).
+The WorldClim MaxEnt model of @Nekrasova2024, recreated with their GBIF download. Main run
+thinned to 0.1° as in the paper; sensitivity run thinned to 0.01°. About 20 minutes each.
 
 ```{r}
 #| label: step-1-nekrasova
-run_step("nekrasova2024_replication.R", "data/derived/nekrasova2024_replication/evaluation_summary.csv")
-run_step("nekrasova2024_replication.R", "data/derived/nekrasova2024_replication_thin0.01/evaluation_summary.csv",
-         args = "0.01")
+# Recreate the WorldClim MaxEnt model of Nekrasova et al. 2024 (Water 16: 2760,
+# doi 10.3390/w16192760) as a baseline for our own river model.
+#
+# What the paper states, and is copied here:
+#   - records: their GBIF download (reference 45, doi 10.15468/dl.a2af8h, 5 May 2024),
+#     their ten field sites (Table 2), the USGS Nonindigenous Aquatic Species database,
+#     and published papers
+#   - thinning: points 0.1 units or less apart removed (ntbox); 532 points remained
+#   - 12 WorldClim variables at 2.5 arc-minutes (Table 1): bio1, 3, 4, 10, 11, 12, 15, 17,
+#     minimum temperature of January, precipitation of April and June, elevation
+#   - current 1970-2000 and 2041-2060 (MIROC6, SSP1-2.6)
+#   - MaxEnt, 35 replicates, the whole distribution (native and introduced)
+#
+# What the paper does not state, and is chosen here:
+#   - MaxEnt settings: maxnet with its defaults, which are those of MaxEnt 3.4
+#     (features by number of records, regularisation 1, cloglog output)
+#   - 35 replicates as 35-fold cross-validation, the MaxEnt default replicate type
+#   - background: 10,000 random land cells worldwide, the MaxEnt default
+#   - their 22 papers are not listed; our literature sites from papers up to 2024 stand in
+#   - record cleaning: absences, 0,0 and country-centre points removed
+#   - thinning: greedy, 0.1 degree, in random order
+
+step_nekrasova2024_replication <- quote({
+suppressPackageStartupMessages({
+  library(terra); library(dplyr); library(readr); library(maxnet)
+})
+terraOptions(progress = 0)
+
+# ---- Settings ----
+worldclim_dir <- "/Volumes/Disk_OR/Freshwater_Invasion_Risk_data/worldclim"
+run_name      <- if (thin_degrees == 0.1) "nekrasova2024_replication" else paste0("nekrasova2024_replication_thin", thin_degrees)
+out_dir       <- file.path("data/derived", run_name)
+fig_dir       <- "outputs/figures"
+new_site_deg  <- 0.1                       # test records must be this far from all records they used
+if (!dir.exists(worldclim_dir)) stop("Plug in the external disk Disk_OR: ", worldclim_dir)
+terra_tmp     <- file.path(dirname(worldclim_dir), "terra_tmp")   # temporary rasters on the disk too
+dir.create(terra_tmp, showWarnings = FALSE)
+terraOptions(tempdir = terra_tmp)
+n_background  <- 10000
+n_replicates  <- 35
+europe        <- ext(-12, 45, 34, 72)      # wider than their Fig. 4 (about -8 to 41, 35 to 69)
+world_factor  <- 4                         # world map at 10 arc-minutes
+seed          <- 2024
+inputs        <- "data/raw/nekrasova2024_inputs"
+
+native_countries <- c("CN", "HK", "MO", "TW", "JP", "KR", "KP", "VN", "MM")
+uncertain_countries <- c("IN", "TH")
+country_centre_records <- c("2249500416", "2249369904", "2249502018", "2249369799", "2249371225")
+papers_after_their_study <- c("Blaha2025", "Bushuiev2025", "DeCarvalhoSouza2025",
+                              "Kutsarov2025", "Lepekha2025", "Zoric2026")
+dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
+dir.create(fig_dir, recursive = TRUE, showWarnings = FALSE)
+set.seed(seed)
+
+# ---- Climate layers ----
+cur <- file.path(worldclim_dir, "current_1970_2000")
+fut <- file.path(worldclim_dir, "future_MIROC6_ssp126_2041_2060")
+bio <- c(1, 3, 4, 10, 11, 12, 15, 17)
+var_names <- c(paste0("bio", bio), "tmin1", "prec4", "prec6", "elev")
+
+current <- c(rast(file.path(cur, sprintf("wc2.1_2.5m_bio_%d.tif", bio))),
+             rast(file.path(cur, "wc2.1_2.5m_tmin_01.tif")),
+             rast(file.path(cur, c("wc2.1_2.5m_prec_04.tif", "wc2.1_2.5m_prec_06.tif"))),
+             rast(file.path(cur, "wc2.1_2.5m_elev.tif")))
+names(current) <- var_names
+future <- c(rast(file.path(fut, "wc2.1_2.5m_bioc_MIROC6_ssp126_2041-2060.tif"))[[bio]],
+            rast(file.path(fut, "wc2.1_2.5m_tmin_MIROC6_ssp126_2041-2060.tif"))[[1]],
+            rast(file.path(fut, "wc2.1_2.5m_prec_MIROC6_ssp126_2041-2060.tif"))[[c(4, 6)]],
+            current[["elev"]])             # elevation does not change
+names(future) <- var_names
+
+# ---- Records they used ----
+their_gbif <- read_tsv(unz(file.path(inputs, "gbif_0016313-240425142415019.zip"), "occurrence.txt"),
+                       col_types = cols(.default = "c"), quote = "") |>
+  transmute(key = gbifID, latitude = as.numeric(decimalLatitude), longitude = as.numeric(decimalLongitude),
+            country = countryCode, occurrenceStatus, origin = "their GBIF download") |>
+  filter(!is.na(latitude), occurrenceStatus != "ABSENT", !(latitude == 0 & longitude == 0),
+         country != "ZZ", !key %in% country_centre_records)
+
+usgs <- jsonlite::fromJSON(file.path(inputs, "usgs_nas_macrobrachium_nipponense.json"))$results |>
+  transmute(latitude = decimalLatitude, longitude = decimalLongitude, country = "US",
+            origin = "USGS NAS") |>
+  filter(!is.na(latitude))
+
+literature <- read_csv("data/raw/literature_records.csv", show_col_types = FALSE) |>
+  filter(precision != "coarse") |>
+  transmute(latitude, longitude, country, source,
+            origin = if_else(source == "Nekrasova2024", "their Table 2", "papers up to 2024"))
+
+their_records <- bind_rows(their_gbif, usgs, filter(literature, !source %in% papers_after_their_study)) |>
+  select(latitude, longitude, country, origin) |>
+  distinct(latitude, longitude, .keep_all = TRUE)
+
+# Greedy thinning: keep a point only if no kept point lies within thin_degrees.
+thin <- function(d, dist) {
+  d <- d[sample(nrow(d)), ]
+  keep <- logical(nrow(d))
+  for (i in seq_len(nrow(d))) {
+    k <- which(keep)
+    keep[i] <- length(k) == 0 ||
+      min(sqrt((d$longitude[k] - d$longitude[i])^2 + (d$latitude[k] - d$latitude[i])^2)) > dist
+  }
+  d[keep, ]
+}
+presence <- thin(their_records, thin_degrees)
+presence <- bind_cols(presence, terra::extract(current, as.matrix(presence[, c("longitude", "latitude")])))
+dropped_no_climate <- sum(!complete.cases(presence[, var_names]))
+presence <- as.data.frame(presence[complete.cases(presence[, var_names]), ])   # maxnet needs a data.frame
+write_csv(presence, file.path(out_dir, "records_used.csv"))
+cat(nrow(their_records), "records,", nrow(presence), "after thinning (paper: 532);",
+    dropped_no_climate, "dropped without climate values (at sea)\n")
+print(table(presence$origin))
+
+# ---- Background ----
+bg <- spatSample(current, n_background, method = "random", na.rm = TRUE, xy = TRUE)
+background <- as.data.frame(bg[, var_names])
+
+# ---- 35-fold cross-validation ----
+auc <- function(p, a) {                     # Mann-Whitney AUC
+  r <- rank(c(p, a)); (sum(r[seq_along(p)]) - length(p) * (length(p) + 1) / 2) / (length(p) * length(a))
+}
+fold <- sample(rep(seq_len(n_replicates), length.out = nrow(presence)))
+models <- vector("list", n_replicates)
+evaluation <- tibble()
+for (k in seq_len(n_replicates)) {
+  train <- presence[fold != k, var_names]; test <- presence[fold == k, var_names]
+  # presences are also added to the background, as MaxEnt does by default
+  m <- maxnet(c(rep(1, nrow(train)), rep(0, nrow(background))), rbind(train, background))
+  models[[k]] <- m
+  p_train <- predict(m, train, type = "cloglog")[, 1]
+  p_test  <- predict(m, test, type = "cloglog")[, 1]
+  p_bg    <- predict(m, background, type = "cloglog")[, 1]
+  # threshold that maximises sensitivity + specificity on the training data
+  cand <- sort(unique(c(p_train, p_bg)))
+  tss_train <- sapply(cand, \(t) mean(p_train >= t) + mean(p_bg < t) - 1)
+  thr <- cand[which.max(tss_train)]
+  evaluation <- bind_rows(evaluation, tibble(
+    replicate = k, n_train = nrow(train), n_test = nrow(test),
+    auc_train = auc(p_train, p_bg), auc_test = auc(p_test, p_bg),
+    threshold = thr, tss_train = max(tss_train),
+    tss_test = mean(p_test >= thr) + mean(p_bg < thr) - 1))
+}
+write_csv(evaluation, file.path(out_dir, "evaluation.csv"))
+saveRDS(models, file.path(out_dir, "maxnet_models.rds"))
+summary_eval <- evaluation |> summarise(across(c(auc_train, auc_test, tss_train, tss_test, threshold),
+                                               list(mean = mean, sd = sd)))
+write_csv(summary_eval, file.path(out_dir, "evaluation_summary.csv"))
+print(as.data.frame(summary_eval), digits = 3)
+
+# ---- Maps: average of the 35 replicates ----
+mean_prediction <- function(m, d) {
+  rowMeans(sapply(m, \(x) predict(x, d, type = "cloglog")[, 1]))
+}
+predict_map <- function(env, file) {
+  r <- predict(env, models, fun = mean_prediction, na.rm = TRUE)
+  names(r) <- "suitability"
+  writeRaster(r, file.path(out_dir, file), overwrite = TRUE, gdal = "COMPRESS=DEFLATE")
+}
+eu_current <- predict_map(crop(current, europe), "europe_current_2.5min.tif")
+eu_future  <- predict_map(crop(future, europe), "europe_2041_2060_2.5min.tif")
+world_current <- predict_map(aggregate(current, world_factor, na.rm = TRUE), "world_current_10min.tif")
+world_future  <- predict_map(aggregate(future, world_factor, na.rm = TRUE), "world_2041_2060_10min.tif")
+
+# ---- Records they did not have ----
+# GBIF records added since their download, and sites from papers after 2024, outside the
+# native range and more than new_site_deg from every record they used.
+our_gbif <- read_csv("data/raw/gbif_records.csv", col_types = cols(.default = "c")) |>
+  filter(!key %in% read_tsv(unz(file.path(inputs, "gbif_0016313-240425142415019.zip"), "occurrence.txt"),
+                            col_types = cols(.default = "c"), quote = "")$gbifID) |>
+  transmute(site = coalesce(locality, stateProvince), latitude = as.numeric(decimalLatitude),
+            longitude = as.numeric(decimalLongitude), country = countryCode, year = as.integer(year),
+            uncertainty = as.numeric(coordinateUncertaintyInMeters), occurrenceStatus, key,
+            origin = "GBIF, newer than their download") |>
+  filter(!occurrenceStatus %in% c("ABSENT", "NOT_DETECTED"), !is.na(latitude),
+         !(latitude == 0 & longitude == 0), !key %in% country_centre_records,
+         is.na(uncertainty) | uncertainty <= 10000)
+new_papers <- read_csv("data/raw/literature_records.csv", show_col_types = FALSE) |>
+  filter(precision != "coarse", source %in% papers_after_their_study) |>
+  transmute(site, latitude, longitude, country, year, origin = source)
+nearest_used <- function(lat, lon) {
+  sapply(seq_along(lat), \(i) min(sqrt((their_records$longitude - lon[i])^2 + (their_records$latitude - lat[i])^2)))
+}
+test_sites <- bind_rows(new_papers, select(our_gbif, site, latitude, longitude, country, year, origin)) |>
+  filter(!country %in% c(native_countries, uncertain_countries)) |>
+  mutate(distance_to_used_deg = nearest_used(latitude, longitude)) |>
+  filter(distance_to_used_deg > new_site_deg) |>
+  distinct(latitude, longitude, .keep_all = TRUE)
+vals <- function(r, d) terra::extract(r, as.matrix(d[, c("longitude", "latitude")]))[, 1]
+test_sites <- test_sites |>
+  mutate(suitability_current = vals(eu_current, test_sites),
+         suitability_2041_2060 = vals(eu_future, test_sites),
+         # outside the Europe window, or on a coastal cell without climate: use the world map
+         suitability_current = coalesce(suitability_current, vals(world_current, test_sites)),
+         suitability_2041_2060 = coalesce(suitability_2041_2060, vals(world_future, test_sites)),
+         above_threshold = suitability_current >= mean(evaluation$threshold),
+         above_0.5 = suitability_current >= 0.5)
+write_csv(test_sites, file.path(out_dir, "test_sites_not_in_their_data.csv"))
+cat("\nRecords they did not have (introduced range, >", new_site_deg, "deg from their records):",
+    nrow(test_sites), "\n")
+cat("Mean training threshold:", round(mean(evaluation$threshold), 3), "\n")
+print(test_sites |> select(origin, site, country, suitability_current, suitability_2041_2060) |>
+        arrange(suitability_current) |> as.data.frame(), digits = 2)
+cat("Share above the threshold:", round(mean(test_sites$above_threshold, na.rm = TRUE), 2),
+    " above 0.5:", round(mean(test_sites$above_0.5, na.rm = TRUE), 2), "\n")
+# Background reference: share of random land cells above the same threshold
+cat("Share of background cells above the threshold:",
+    round(mean(mean_prediction(models, background) >= mean(evaluation$threshold)), 2), "\n")
+
+# ---- Figures ----
+pal <- hcl.colors(100, "Reds 3", rev = TRUE)
+land <- !is.na(current[["elev"]])
+map_panel <- function(r, title, pts_used, pts_new, e) {
+  plot(crop(land, e), col = c("white", "grey92"), legend = FALSE, axes = FALSE, mar = c(1, 1, 2, 4))
+  plot(r, col = pal, range = c(0, 1), add = TRUE, legend = TRUE,
+       plg = list(title = "Suitability", cex = 0.8))
+  if (!is.null(pts_used)) points(pts_used$longitude, pts_used$latitude, pch = 16, cex = 0.5, col = "grey20")
+  if (!is.null(pts_new)) points(pts_new$longitude, pts_new$latitude, pch = 21, cex = 0.9, bg = "#3B82F6", col = "white")
+  title(title, cex.main = 1)
+}
+in_eu <- \(d) d[d$longitude > xmin(europe) & d$longitude < xmax(europe) & d$latitude > ymin(europe) & d$latitude < ymax(europe), ]
+png(file.path(fig_dir, paste0(run_name, "_europe.png")), width = 2400, height = 1150, res = 200)
+par(mfrow = c(1, 2))
+map_panel(eu_current, "Current (1970-2000)", in_eu(presence), in_eu(test_sites), europe)
+map_panel(eu_future, "2041-2060, MIROC6 SSP1-2.6", in_eu(presence), in_eu(test_sites), europe)
+mtext("Dark dots: records used for the model. Blue: records they did not have.",
+      side = 1, outer = TRUE, line = -1.2, cex = 0.8)
+dev.off()
+png(file.path(fig_dir, paste0(run_name, "_world.png")), width = 2400, height = 2200, res = 200)
+par(mfrow = c(2, 1))
+map_panel(world_current, "Current (1970-2000), 10 arc-minutes", presence, test_sites, ext(world_current))
+map_panel(world_future, "2041-2060, MIROC6 SSP1-2.6", presence, test_sites, ext(world_future))
+dev.off()
+tmpFiles(current = TRUE, remove = TRUE)
+cat("Done\n")
+})
+run_if_needed("nekrasova2024_replication",
+              step_nekrasova2024_replication,
+              inputs = c("data/raw/nekrasova2024_inputs/gbif_0016313-240425142415019.zip",
+                       "data/raw/nekrasova2024_inputs/usgs_nas_macrobrachium_nipponense.json",
+                       "data/raw/gbif_records.csv",
+                       "data/raw/literature_records.csv"),
+              outputs = c("data/derived/nekrasova2024_replication/evaluation_summary.csv",
+                        "data/derived/nekrasova2024_replication/maxnet_models.rds",
+                        "data/derived/nekrasova2024_replication/europe_current_2.5min.tif"),
+              params = list(thin_degrees = 0.1))
+run_if_needed("nekrasova2024_replication_thin0.01",
+              step_nekrasova2024_replication,
+              inputs = c("data/raw/nekrasova2024_inputs/gbif_0016313-240425142415019.zip",
+                       "data/raw/nekrasova2024_inputs/usgs_nas_macrobrachium_nipponense.json",
+                       "data/raw/gbif_records.csv",
+                       "data/raw/literature_records.csv"),
+              outputs = c("data/derived/nekrasova2024_replication_thin0.01/evaluation_summary.csv"),
+              params = list(thin_degrees = 0.01))
+```
+
+```{r}
+#| label: tbl-step-1
 read_csv("data/derived/nekrasova2024_replication/evaluation_summary.csv", show_col_types = FALSE) |>
   select(auc_train_mean, auc_test_mean, tss_test_mean, threshold_mean) |>
   knitr::kable(digits = 3, caption = "Step 1, 0.1° thinning: cross-validated performance.")
@@ -607,12 +1051,241 @@ show_figure("nekrasova2024_replication_europe.png")
 
 ## Step 2: water model
 
-The same records and method with six DynQual water variables.
+The same records and method with six DynQual water variables. About 30 minutes.
 
 ```{r}
 #| label: step-2-water
-run_step("river_model.R", "data/derived/river_model/evaluation_summary.csv",
-         depends = "data/derived/nekrasova2024_replication/evaluation_summary.csv")
+# Step 2 of the modelling plan: the same records, method and tests as the recreation of
+# Nekrasova et al. 2024 (scripts/nekrasova2024_replication.R), but with water variables
+# from DynQual instead of air climate from WorldClim.
+#
+# Variables (DynQual monthly averages 2000-2019, 5 arc-minutes, about 10 km):
+#   water_temp_mean, water_temp_warmest, water_temp_coldest   degrees C (below 0 stored as 0.1)
+#   log_flow        log10 of mean discharge (m3/s)
+#   flow_range      log10 of highest / lowest monthly discharge
+#   sea_km          distance to the sea (km), from the WorldClim land mask; the Caspian counts as sea
+# Salinity is left out: DynQual has no seawater and its values are wrong in estuaries.
+#
+# Kept the same as step 1: the 0.1 degree thinned records (records_used.csv), maxnet with
+# MaxEnt 3.4 defaults, 35-fold cross-validation, 10,000 random land cells as background,
+# and the same test records they did not have.
+# One addition: records in the same 10 km cell are kept once, as MaxEnt does.
+
+step_river_model <- quote({
+suppressPackageStartupMessages({
+  library(terra); library(dplyr); library(readr); library(maxnet)
+})
+
+# ---- Settings ----
+data_disk <- "/Volumes/Disk_OR/Freshwater_Invasion_Risk_data"
+if (!dir.exists(data_disk)) stop("Plug in the external disk Disk_OR: ", data_disk)
+cache      <- file.path(data_disk, "river_prawn_cache")
+worldclim  <- file.path(data_disk, "worldclim", "current_1970_2000")
+step1_dir  <- "data/derived/nekrasova2024_replication"
+out_dir    <- "data/derived/river_model"
+fig_dir    <- "outputs/figures"
+n_background <- 10000
+n_replicates <- 35
+europe     <- ext(-12, 45, 34, 72)
+seed       <- 2024
+terra_tmp  <- file.path(data_disk, "terra_tmp")
+dir.create(terra_tmp, showWarnings = FALSE)
+terraOptions(tempdir = terra_tmp, progress = 0)
+dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
+set.seed(seed)
+
+# ---- Water variables ----
+var_file <- file.path(cache, "river_model_variables_2000_2019.tif")
+if (!file.exists(var_file)) {
+  temp <- rast(file.path(cache, "dynqual_temperature_monthly_2000_2019.tif"))
+  flow <- rast(file.path(cache, "dynqual_flow_monthly_2000_2019.tif"))
+  # land: at least half of the four WorldClim 2.5' cells in each 5' cell
+  land <- aggregate(!is.na(rast(file.path(worldclim, "wc2.1_2.5m_elev.tif"))), 2, fun = "mean") >= 0.5
+  sea  <- classify(land, cbind(c(0, 1), c(1, NA)))      # sea 1, land NA
+  sea_km <- distance(sea) / 1000                          # distance from each land cell to the sea
+  vars <- c(mean(temp), max(temp), min(temp),
+            log10(mean(flow) + 0.001), log10((max(flow) + 0.001) / (min(flow) + 0.001)),
+            mask(sea_km, land, maskvalues = 0))
+  names(vars) <- c("water_temp_mean", "water_temp_warmest", "water_temp_coldest",
+                   "log_flow", "flow_range", "sea_km")
+  writeRaster(vars, var_file, overwrite = TRUE, gdal = "COMPRESS=DEFLATE")
+}
+env <- rast(var_file)
+var_names <- names(env)
+
+# ---- Records: the same thinned points as step 1 ----
+step1 <- read_csv(file.path(step1_dir, "records_used.csv"), show_col_types = FALSE)
+presence <- step1 |> select(longitude, latitude, country, origin)
+presence$cell <- cellFromXY(env, as.matrix(presence[, c("longitude", "latitude")]))
+presence <- bind_cols(presence, terra::extract(env, presence$cell))
+no_water_data <- sum(!complete.cases(presence[, var_names]))
+presence <- presence |> filter(complete.cases(across(all_of(var_names)))) |> distinct(cell, .keep_all = TRUE)
+presence <- as.data.frame(presence)
+write_csv(presence, file.path(out_dir, "records_used.csv"))
+cat(nrow(step1), "records from step 1;", no_water_data, "without DynQual values;",
+    nrow(presence), "used after one per cell\n")
+
+background <- as.data.frame(spatSample(env, n_background, method = "random", na.rm = TRUE)[, var_names])
+
+# ---- 35-fold cross-validation (same code as step 1) ----
+auc <- function(p, a) {
+  r <- rank(c(p, a)); (sum(r[seq_along(p)]) - length(p) * (length(p) + 1) / 2) / (length(p) * length(a))
+}
+fold <- sample(rep(seq_len(n_replicates), length.out = nrow(presence)))
+models <- vector("list", n_replicates)
+evaluation <- tibble()
+for (k in seq_len(n_replicates)) {
+  train <- presence[fold != k, var_names]; test <- presence[fold == k, var_names]
+  # glmnet sometimes fails to converge for one fold; such a run is skipped and recorded
+  m <- tryCatch(maxnet(c(rep(1, nrow(train)), rep(0, nrow(background))), rbind(train, background)),
+                error = function(e) NULL)
+  if (is.null(m)) {
+    evaluation <- bind_rows(evaluation, tibble(replicate = k, n_train = nrow(train), n_test = nrow(test),
+                                               converged = FALSE))
+    next
+  }
+  models[[k]] <- m
+  p_train <- predict(m, train, type = "cloglog")[, 1]
+  p_test  <- predict(m, test, type = "cloglog")[, 1]
+  p_bg    <- predict(m, background, type = "cloglog")[, 1]
+  cand <- sort(unique(c(p_train, p_bg)))
+  tss_train <- sapply(cand, \(t) mean(p_train >= t) + mean(p_bg < t) - 1)
+  thr <- cand[which.max(tss_train)]
+  evaluation <- bind_rows(evaluation, tibble(
+    replicate = k, n_train = nrow(train), n_test = nrow(test), converged = TRUE,
+    auc_train = auc(p_train, p_bg), auc_test = auc(p_test, p_bg),
+    threshold = thr, tss_train = max(tss_train),
+    tss_test = mean(p_test >= thr) + mean(p_bg < thr) - 1))
+}
+models <- Filter(Negate(is.null), models)
+cat(sum(!evaluation$converged), "of", n_replicates, "runs did not converge and were skipped\n")
+write_csv(evaluation, file.path(out_dir, "evaluation.csv"))
+saveRDS(models, file.path(out_dir, "maxnet_models.rds"))
+summary_eval <- evaluation |> summarise(across(c(auc_train, auc_test, tss_train, tss_test, threshold),
+                                               list(mean = \(x) mean(x, na.rm = TRUE), sd = \(x) sd(x, na.rm = TRUE))))
+write_csv(summary_eval, file.path(out_dir, "evaluation_summary.csv"))
+print(as.data.frame(summary_eval), digits = 3)
+threshold <- mean(evaluation$threshold, na.rm = TRUE)
+
+mean_prediction <- function(m, d) rowMeans(sapply(m, \(x) predict(x, d, type = "cloglog")[, 1]))
+
+# ---- Which variables matter: drop in AUC when one variable is shuffled ----
+importance <- function(models, pres, bg, vars) {
+  base <- auc(mean_prediction(models, pres[, vars]), mean_prediction(models, bg[, vars]))
+  sapply(vars, \(v) {
+    p <- pres[, vars]; b <- bg[, vars]
+    both <- sample(c(p[[v]], b[[v]])); p[[v]] <- both[seq_len(nrow(p))]; b[[v]] <- both[-seq_len(nrow(p))]
+    base - auc(mean_prediction(models, p), mean_prediction(models, b))
+  })
+}
+
+# ---- Maps ----
+predict_map <- function(e, file) {
+  r <- predict(e, models, fun = mean_prediction, na.rm = TRUE)
+  names(r) <- "suitability"
+  writeRaster(r, file.path(out_dir, file), overwrite = TRUE, gdal = "COMPRESS=DEFLATE")
+}
+eu_map    <- predict_map(crop(env, europe), "europe_2000_2019_5min.tif")
+world_map <- predict_map(env, "world_2000_2019_5min.tif")
+
+# ---- Same test records as step 1, both models side by side ----
+test <- read_csv(file.path(step1_dir, "test_sites_not_in_their_data.csv"), show_col_types = FALSE)
+test_env <- terra::extract(env, as.matrix(test[, c("longitude", "latitude")]))
+test$river_model <- NA_real_
+ok <- complete.cases(test_env)
+test$river_model[ok] <- mean_prediction(models, as.data.frame(test_env[ok, ]))
+test <- test |> rename(worldclim_model = suitability_current) |>
+  select(origin, site, country, latitude, longitude, worldclim_model, river_model)
+
+# WorldClim model from step 1: background predictions and importance, for a fair comparison
+wc_models <- readRDS(file.path(step1_dir, "maxnet_models.rds"))
+wc_threshold <- mean(read_csv(file.path(step1_dir, "evaluation.csv"), show_col_types = FALSE)$threshold)
+bio <- c(1, 3, 4, 10, 11, 12, 15, 17)
+wc_names <- c(paste0("bio", bio), "tmin1", "prec4", "prec6", "elev")
+wc <- c(rast(file.path(worldclim, sprintf("wc2.1_2.5m_bio_%d.tif", bio))),
+        rast(file.path(worldclim, "wc2.1_2.5m_tmin_01.tif")),
+        rast(file.path(worldclim, c("wc2.1_2.5m_prec_04.tif", "wc2.1_2.5m_prec_06.tif"))),
+        rast(file.path(worldclim, "wc2.1_2.5m_elev.tif")))
+names(wc) <- wc_names
+wc_background <- as.data.frame(spatSample(wc, n_background, method = "random", na.rm = TRUE)[, wc_names])
+wc_bg_pred <- mean_prediction(wc_models, wc_background)
+river_bg_pred <- mean_prediction(models, background)
+
+test <- test |> mutate(worldclim_above = worldclim_model >= wc_threshold,
+                       river_above = river_model >= threshold)
+write_csv(test, file.path(out_dir, "test_sites_both_models.csv"))
+both <- test |> filter(!is.na(worldclim_model), !is.na(river_model))
+comparison <- tibble(
+  model = c("WorldClim (step 1)", "Water (step 2)"),
+  n_variables = c(length(wc_names), length(var_names)),
+  auc_random_folds = c(mean(read_csv(file.path(step1_dir, "evaluation.csv"), show_col_types = FALSE)$auc_test),
+                       mean(evaluation$auc_test, na.rm = TRUE)),
+  test_sites = nrow(both),
+  auc_new_sites_vs_background = c(auc(both$worldclim_model, wc_bg_pred), auc(both$river_model, river_bg_pred)),
+  share_new_sites_above_threshold = c(mean(both$worldclim_above), mean(both$river_above)),
+  share_background_above_threshold = c(mean(wc_bg_pred >= wc_threshold), mean(river_bg_pred >= threshold)),
+  median_new_sites = c(median(both$worldclim_model), median(both$river_model)))
+write_csv(comparison, file.path(out_dir, "comparison_with_worldclim.csv"))
+cat("\nTest records they did not have:", nrow(test), "; with values in both models:", nrow(both), "\n")
+print(as.data.frame(comparison), digits = 3)
+cat("\nBy region (median suitability, number above each model's threshold):\n")
+print(as.data.frame(both |>
+  mutate(region = case_when(country == "US" ~ "USA", country %in% c("DE", "HU", "RS", "RO", "BG") ~ "Danube",
+                            TRUE ~ "other")) |>
+  group_by(region) |>
+  summarise(n = n(), worldclim_median = median(worldclim_model), worldclim_above = sum(worldclim_above),
+            river_median = median(river_model), river_above = sum(river_above))), digits = 2)
+named <- c("Racklau harbour, Passau", "Kövecses pond, Lipót", "Boljetin River, Lepenski Vir")
+print(as.data.frame(test |> filter(site %in% named) |> select(site, worldclim_model, river_model)), digits = 2)
+
+set.seed(seed)
+imp <- bind_rows(
+  tibble(model = "Water (step 2)", variable = var_names,
+         auc_drop = importance(models, presence, background, var_names)),
+  tibble(model = "WorldClim (step 1)", variable = wc_names,
+         auc_drop = importance(wc_models, as.data.frame(step1), wc_background, wc_names))) |>
+  arrange(model, desc(auc_drop))
+write_csv(imp, file.path(out_dir, "variable_importance.csv"))
+cat("\nDrop in AUC when a variable is shuffled:\n"); print(as.data.frame(imp), digits = 2)
+
+# ---- Figures ----
+pal <- hcl.colors(100, "Reds 3", rev = TRUE)
+panel <- function(r, title, e, pts_used = NULL, pts_new = NULL) {
+  plot(crop(!is.na(env[["sea_km"]]), e), col = c("white", "grey92"), legend = FALSE, axes = FALSE,
+       mar = c(1, 1, 2, 4))
+  plot(r, col = pal, range = c(0, 1), add = TRUE, plg = list(title = "Suitability", cex = 0.8))
+  if (!is.null(pts_used)) points(pts_used$longitude, pts_used$latitude, pch = 16, cex = 0.5, col = "grey20")
+  if (!is.null(pts_new)) points(pts_new$longitude, pts_new$latitude, pch = 21, cex = 0.9, bg = "#3B82F6", col = "white")
+  title(title, cex.main = 1)
+}
+in_e <- \(d, e) d[d$longitude > xmin(e) & d$longitude < xmax(e) & d$latitude > ymin(e) & d$latitude < ymax(e), ]
+wc_eu <- rast(file.path(step1_dir, "europe_current_2.5min.tif"))
+png(file.path(fig_dir, "river_model_vs_worldclim_europe.png"), width = 2400, height = 1150, res = 200)
+par(mfrow = c(1, 2))
+panel(wc_eu, "Air climate (WorldClim, step 1)", europe, in_e(step1, europe), in_e(test, europe))
+panel(eu_map, "Water (DynQual 2000-2019, step 2)", europe, in_e(presence, europe), in_e(test, europe))
+mtext("Dark dots: records used for the model. Blue: records they did not have.",
+      side = 1, outer = TRUE, line = -1.2, cex = 0.8)
+dev.off()
+png(file.path(fig_dir, "river_model_world.png"), width = 2400, height = 1150, res = 200)
+panel(world_map, "Water model (DynQual 2000-2019)", ext(world_map), presence, test)
+dev.off()
+tmpFiles(current = TRUE, remove = TRUE)
+cat("Done\n")
+})
+run_if_needed("river_model",
+              step_river_model,
+              inputs = c("data/derived/nekrasova2024_replication/records_used.csv",
+                       "data/derived/nekrasova2024_replication/test_sites_not_in_their_data.csv",
+                       "data/derived/nekrasova2024_replication/evaluation.csv",
+                       "data/derived/nekrasova2024_replication/maxnet_models.rds"),
+              outputs = c("data/derived/river_model/evaluation_summary.csv",
+                        "data/derived/river_model/records_used.csv",
+                        "data/derived/river_model/variable_importance.csv"))
+```
+
+```{r}
+#| label: tbl-step-2
 read_csv("data/derived/river_model/variable_importance.csv", show_col_types = FALSE) |>
   arrange(model, desc(auc_drop)) |>
   knitr::kable(digits = 3, caption = "Step 2: drop in AUC when each variable is shuffled.")
@@ -624,14 +1297,464 @@ read_csv("data/derived/river_model/variable_importance.csv", show_col_types = FA
 show_figure("river_model_vs_worldclim_europe.png")
 ```
 
-## Water temperature: DynQual against measurements
+## Water temperature: DynQual against measurements (GRQA)
+
+About 5 minutes.
 
 ```{r}
-#| label: step-temperature-checks
-run_step("water_temperature_check.R", "data/derived/water_temperature_check/agreement_by_flow.csv")
-run_step("water_temperature_correction.R", "data/derived/water_temperature_correction/coefficients.csv",
-         depends = "data/derived/water_temperature_check/agreement_by_flow.csv")
-run_step("taiwan_temperature_check.R", "data/derived/taiwan_temperature_check/summary.csv")
+#| label: step-temperature-check
+# Check DynQual water temperature against measured river temperatures.
+#
+# Measurements: GRQA, Global River Water Quality Archive v1.4 (Virro et al. 2021,
+# doi 10.5194/essd-13-5483-2021; data doi 10.5281/zenodo.15335450, CC BY 4.0), parameter TEMP.
+# It combines GLORICH, GEMStat, Waterbase (EU), WQP (USA) and CESI (Canada). It has no
+# sites in Japan, Korea, Taiwan, Iraq, Iran or Ukraine.
+#
+# Method:
+#   - measurements 2000-2019 (the DynQual period), IQR outliers flagged by GRQA removed
+#   - per site: mean of each calendar month; first per year and month, then across years
+#   - sites kept if all 12 months have data from at least min_years different years
+#   - compared with the DynQual cell the site lies in: yearly mean, warmest and coldest month
+#     (the variables used in the models), split by DynQual flow and region
+#   - WorldClim air temperature (bio1) as a simple alternative for the yearly mean
+
+step_water_temperature_check <- quote({
+suppressPackageStartupMessages({
+  library(terra); library(dplyr); library(readr); library(data.table)
+})
+
+data_disk <- "/Volumes/Disk_OR/Freshwater_Invasion_Risk_data"
+if (!dir.exists(data_disk)) stop("Plug in the external disk Disk_OR: ", data_disk)
+grqa_file <- file.path(data_disk, "grqa", "GRQA_data", "TEMP_GRQA.csv")
+cache     <- file.path(data_disk, "river_prawn_cache")
+out_dir   <- "data/derived/water_temperature_check"
+fig_dir   <- "outputs/figures"
+years     <- 2000:2019
+min_years <- 2           # years with data needed for each calendar month
+near_km   <- 25          # measuring sites this close to a prawn record are listed separately
+dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
+
+# ---- Measured monthly means ----
+d <- fread(grqa_file, sep = ";", select = c("lat_wgs84", "lon_wgs84", "obs_date", "site_id", "site_country",
+                                             "obs_value", "source", "obs_iqr_outlier"))
+d[, `:=`(year = as.integer(substr(obs_date, 1, 4)), month = as.integer(substr(obs_date, 6, 7)))]
+d <- d[year %in% years & obs_iqr_outlier != "yes" & obs_value > -2 & obs_value < 45]
+ym <- d[, .(t = mean(obs_value)), by = .(site_id, source, year, month)]
+mm <- ym[, .(t = mean(t), n_years = .N), by = .(site_id, source, month)][n_years >= min_years]
+full <- mm[, .N, by = .(site_id, source)][N == 12]
+mm <- mm[full, on = .(site_id, source)]
+obs <- mm[, .(obs_mean = mean(t), obs_warmest = max(t), obs_coldest = min(t),
+              years_per_month = round(mean(n_years), 1)), by = .(site_id, source)]
+loc <- unique(d[, .(site_id, source, site_country, lat = lat_wgs84, lon = lon_wgs84)], by = c("site_id", "source"))
+obs <- merge(obs, loc, by = c("site_id", "source"))
+# The same site can come from two sources (e.g. GEMStat and Waterbase): keep one per location
+obs <- obs[order(-years_per_month)][!duplicated(obs[order(-years_per_month), .(round(lat, 3), round(lon, 3))])]
+cat(uniqueN(d$site_id), "sites with measurements 2000-2019;", nrow(obs), "with all 12 months\n")
+
+# ---- DynQual at the sites ----
+temp <- rast(file.path(cache, "dynqual_temperature_monthly_2000_2019.tif"))
+flow <- rast(file.path(cache, "dynqual_flow_monthly_2000_2019.tif"))
+air  <- rast(file.path(cache, "worldclim_12_variables_5min.tif"))[["bio1"]]
+xy <- as.matrix(obs[, .(lon, lat)])
+mod <- as.matrix(terra::extract(temp, xy))
+obs[, `:=`(model_mean = rowMeans(mod), model_warmest = apply(mod, 1, max), model_coldest = apply(mod, 1, min),
+           flow_m3s = rowMeans(as.matrix(terra::extract(flow, xy))),
+           air_mean = terra::extract(air, xy)[, 1])]
+obs <- obs[!is.na(model_mean)]
+obs[, flow_class := cut(flow_m3s, c(-Inf, 1, 10, 100, Inf), labels = c("< 1 m3/s", "1-10", "10-100", "> 100"))]
+obs[, region := fcase(
+  lon > -170 & lon < -50 & lat > 15, "North America",
+  lon > -30 & lon < 45 & lat > 34, "Europe",
+  lon >= 60 & lon < 150 & lat > 18, "East and South Asia",
+  default = "other")]
+
+# ---- Agreement ----
+agree <- function(o, m) list(n = length(o), bias = mean(m - o), mae = mean(abs(m - o)),
+                             rmse = sqrt(mean((m - o)^2)), r = cor(o, m))
+summarise_by <- function(dt, by) {
+  rbindlist(lapply(c("mean", "warmest", "coldest"), \(v) {
+    dt[, c(list(variable = v), agree(get(paste0("obs_", v)), get(paste0("model_", v)))), by = by]
+  }))
+}
+by_flow <- summarise_by(obs, "flow_class")[order(variable, flow_class)]
+by_region <- summarise_by(obs[flow_m3s >= 10], "region")[order(variable, region)]
+asia <- summarise_by(obs[flow_m3s >= 10 & region == "East and South Asia"], "site_country")[order(variable, -n)]
+fwrite(asia, file.path(out_dir, "agreement_asia_by_country_flow10.csv"))
+fwrite(by_flow, file.path(out_dir, "agreement_by_flow.csv"))
+fwrite(by_region, file.path(out_dir, "agreement_by_region_flow10.csv"))
+cat("\nDynQual minus measured, by DynQual flow (all regions):\n"); print(by_flow, digits = 2)
+cat("\nBy region, cells with at least 10 m3/s:\n"); print(by_region, digits = 2)
+cat("\nEast and South Asia by country, at least 10 m3/s:\n"); print(asia, digits = 2)
+air_vs_water <- obs[, .(n = .N, r_dynqual = cor(obs_mean, model_mean), r_air = cor(obs_mean, air_mean),
+                        mae_dynqual = mean(abs(model_mean - obs_mean)), mae_air = mean(abs(air_mean - obs_mean))),
+                    by = flow_class][order(flow_class)]
+fwrite(air_vs_water, file.path(out_dir, "dynqual_vs_air_temperature.csv"))
+cat("\nYearly mean: DynQual against WorldClim air temperature as predictor of measured water temperature:\n")
+print(air_vs_water, digits = 2)
+# Danube basin (HydroBASINS level 3 polygon that contains Vienna)
+danube <- vect(file.path(cache, "hybas_eu_lev03_v1c", "hybas_eu_lev03_v1c.shp"))
+dan_poly <- danube[relate(danube, vect(cbind(16.37, 48.21), crs = "EPSG:4326"), "contains")[, 1], ]
+obs[, in_danube := relate(vect(as.matrix(obs[, .(lon, lat)]), crs = "EPSG:4326"), dan_poly, "intersects")[, 1]]
+dan <- summarise_by(obs[in_danube == TRUE], "flow_class")[order(variable, flow_class)]
+fwrite(dan, file.path(out_dir, "agreement_danube_basin.csv"))
+cat("\nDanube basin:\n"); print(dan, digits = 2)
+fwrite(obs, file.path(out_dir, "sites.csv"))
+
+# ---- Measuring sites near prawn records ----
+rec <- rbind(
+  fread("data/derived/river_model/records_used.csv")[, .(longitude, latitude, country)],
+  fread("data/derived/nekrasova2024_replication/test_sites_not_in_their_data.csv")[, .(longitude, latitude, country)])
+dist_km <- distance(as.matrix(obs[, .(lon, lat)]), as.matrix(rec[, .(longitude, latitude)]), lonlat = TRUE) / 1000
+obs[, nearest_record_km := apply(dist_km, 1, min)]
+near <- obs[nearest_record_km <= near_km][order(region, site_country)]
+fwrite(near, file.path(out_dir, "sites_near_prawn_records.csv"))
+cat("\nMeasuring sites within", near_km, "km of a prawn record:", nrow(near), "\n")
+print(near[, .(site_country, region, lat = round(lat, 2), lon = round(lon, 2), flow = round(flow_m3s),
+               obs_mean, model_mean, obs_warmest, model_warmest, obs_coldest, model_coldest)], digits = 3)
+
+# ---- Figures ----
+cols <- c("< 1 m3/s" = "#D55E00", "1-10" = "#E69F00", "10-100" = "#56B4E9", "> 100" = "#0072B2")
+png(file.path(fig_dir, "water_temperature_check.png"), width = 2700, height = 1000, res = 200)
+par(mfrow = c(1, 3), mar = c(4.5, 4.5, 2.5, 1))
+for (v in c("mean", "warmest", "coldest")) {
+  o <- obs[[paste0("obs_", v)]]; m <- obs[[paste0("model_", v)]]
+  lim <- range(c(o, m))
+  plot(o, m, pch = 16, cex = 0.35, col = adjustcolor(cols[as.character(obs$flow_class)], 0.5),
+       xlim = lim, ylim = lim, xlab = "Measured (°C)", ylab = "DynQual (°C)",
+       main = c(mean = "Yearly mean", warmest = "Warmest month", coldest = "Coldest month")[v])
+  abline(0, 1, col = "grey30")
+  if (v == "mean") legend("topleft", legend = paste("flow", names(cols)), col = cols, pch = 16, bty = "n", cex = 0.85)
+}
+dev.off()
+tmp <- obs[region == "Europe" & flow_m3s >= 10]
+png(file.path(fig_dir, "water_temperature_check_europe_coldest_month.png"), width = 2000, height = 1600, res = 200)
+eu <- ext(-12, 45, 34, 72)
+plot(crop(!is.na(temp[[1]]), eu), col = c("white", "grey92"), legend = FALSE, axes = FALSE, mar = c(1, 1, 2, 5))
+b <- pmax(-6, pmin(6, tmp$model_coldest - tmp$obs_coldest))
+pal <- hcl.colors(13, "Blue-Red 2")
+points(tmp$lon, tmp$lat, pch = 21, cex = 0.9, col = "white", lwd = 0.3, bg = pal[round((b + 6) / 12 * 12) + 1])
+points(rec$longitude, rec$latitude, pch = 4, cex = 0.6, col = "grey20")
+legend(x = 27, y = 71.5, bg = "white", legend = c("DynQual 6 °C warmer", "3", "same", "-3", "DynQual 6 °C colder", "prawn record"),
+       pt.bg = c(pal[c(13, 10, 7, 4, 1)], NA), pch = c(21, 21, 21, 21, 21, 4), col = c(rep("white", 5), "grey20"),
+       bty = "n", cex = 0.8)
+title("Coldest month: DynQual minus measured, rivers of at least 10 m3/s", cex.main = 1)
+dev.off()
+cat("Done\n")
+})
+run_if_needed("water_temperature_check",
+              step_water_temperature_check,
+              inputs = c("data/derived/river_model/records_used.csv",
+                       "data/derived/nekrasova2024_replication/test_sites_not_in_their_data.csv"),
+              outputs = c("data/derived/water_temperature_check/agreement_by_flow.csv",
+                        "data/derived/water_temperature_check/sites.csv"))
+```
+
+## Corrected water temperature (sensitivity test)
+
+About 5 minutes.
+
+```{r}
+#| label: step-temperature-correction
+# Correct DynQual water temperature with measurements (step 2 of the temperature work).
+#
+# DynQual winters are too cold in the Danube basin (and Taiwan), summers too warm in India.
+# Here measured temperature is predicted from DynQual, air temperature and flow:
+#   measured = a + b * DynQual + c * air + d * log10(flow)
+# separately for the yearly mean (air: WorldClim bio1), the warmest month (bio10, warmest
+# quarter) and the coldest month (bio11, coldest quarter).
+# Fitted on the GRQA sites of scripts/water_temperature_check.R (all 12 months, 2000-2019).
+#
+# Checks:
+#   - leave one region out (Europe, North America, East and South Asia, other) and the Danube
+#     basin: error of DynQual as it is against the corrected values
+#   - Taiwan (not in GRQA): single grab samples of January (coldest month) and August
+#     (warmest month) from data/raw/WQX_P_01_Resource.zip; rough, see the logbook
+
+step_water_temperature_correction <- quote({
+suppressPackageStartupMessages({library(terra); library(data.table)})
+
+data_disk <- "/Volumes/Disk_OR/Freshwater_Invasion_Risk_data"
+if (!dir.exists(data_disk)) stop("Plug in the external disk Disk_OR: ", data_disk)
+cache   <- file.path(data_disk, "river_prawn_cache")
+out_dir <- "data/derived/water_temperature_correction"
+dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
+terra_tmp <- file.path(data_disk, "terra_tmp"); dir.create(terra_tmp, showWarnings = FALSE)
+terraOptions(tempdir = terra_tmp, progress = 0)
+
+water <- rast(file.path(cache, "river_model_variables_2000_2019.tif"))
+air   <- rast(file.path(cache, "worldclim_12_variables_5min.tif"))[[c("bio1", "bio10", "bio11")]]
+pairs <- data.table(variable = c("mean", "warmest", "coldest"),
+                    dynqual = c("water_temp_mean", "water_temp_warmest", "water_temp_coldest"),
+                    air = c("bio1", "bio10", "bio11"))
+
+# ---- Sites ----
+s <- fread("data/derived/water_temperature_check/sites.csv")
+xy <- as.matrix(s[, .(lon, lat)])
+s <- cbind(s, as.data.table(terra::extract(air, xy)), log_flow = terra::extract(water[["log_flow"]], xy)[, 1])
+s <- s[complete.cases(s[, .(bio1, bio10, bio11, log_flow)])]
+s[, group := fifelse(in_danube, "Danube basin", region)]
+cat(nrow(s), "sites\n")
+
+fit_one <- function(d, v) {
+  p <- pairs[variable == v]
+  lm(as.formula(sprintf("obs_%s ~ model_%s + %s + log_flow", v, v, p$air)), data = d)
+}
+
+# ---- Leave one region out ----
+check <- rbindlist(lapply(pairs$variable, \(v) rbindlist(lapply(unique(s$group), \(g) {
+  train <- s[group != g & !(g == "Europe" & in_danube)]   # keep the Danube out when Europe is out
+  test <- s[group == g]
+  m <- fit_one(train, v)
+  o <- test[[paste0("obs_", v)]]; raw <- test[[paste0("model_", v)]]; cor <- predict(m, test)
+  data.table(variable = v, left_out = g, n = nrow(test),
+             bias_dynqual = mean(raw - o), mae_dynqual = mean(abs(raw - o)),
+             bias_corrected = mean(cor - o), mae_corrected = mean(abs(cor - o)))
+}))))
+fwrite(check, file.path(out_dir, "leave_region_out.csv"))
+cat("\nLeft-out regions: DynQual as it is against corrected (degrees C):\n"); print(check, digits = 2)
+
+# ---- Final fit on all sites ----
+models <- lapply(pairs$variable, \(v) fit_one(s, v)); names(models) <- pairs$variable
+coefs <- rbindlist(lapply(names(models), \(v) data.table(variable = v, term = names(coef(models[[v]])),
+                                                         estimate = coef(models[[v]]),
+                                                         r2 = summary(models[[v]])$r.squared)))
+fwrite(coefs, file.path(out_dir, "coefficients.csv"))
+cat("\nCoefficients:\n"); print(coefs, digits = 3)
+
+# ---- Corrected layers ----
+corr_file <- file.path(cache, "river_model_variables_corrected_2000_2019.tif")
+corrected <- water
+for (i in seq_len(nrow(pairs))) {
+  b <- coef(models[[pairs$variable[i]]])
+  r <- b[1] + b[2] * water[[pairs$dynqual[i]]] + b[3] * air[[pairs$air[i]]] + b[4] * water[["log_flow"]]
+  corrected[[pairs$dynqual[i]]] <- max(r, 0)       # water does not go below 0
+}
+names(corrected) <- names(water)
+writeRaster(corrected, corr_file, overwrite = TRUE, gdal = "COMPRESS=DEFLATE")
+
+# ---- Taiwan grab samples (not used in the fit) ----
+tw <- fread(cmd = "unzip -p data/raw/WQX_P_01_Resource.zip \"River Water Quality Monitoring Data.csv\"")
+tw <- tw[itemengabbreviation == "WT", .(siteid, lon = twd97lon, lat = twd97lat,
+                                         year = as.integer(substr(sampledate, 1, 4)),
+                                         month = as.integer(substr(sampledate, 6, 7)),
+                                         t = suppressWarnings(as.numeric(itemvalue)))][!is.na(t)]
+twxy <- as.matrix(tw[, .(lon, lat)])
+tw[, `:=`(coldest_raw = terra::extract(water[["water_temp_coldest"]], twxy)[, 1],
+          coldest_cor = terra::extract(corrected[["water_temp_coldest"]], twxy)[, 1],
+          warmest_raw = terra::extract(water[["water_temp_warmest"]], twxy)[, 1],
+          warmest_cor = terra::extract(corrected[["water_temp_warmest"]], twxy)[, 1],
+          flow = 10^terra::extract(water[["log_flow"]], twxy)[, 1])]
+taiwan <- rbind(
+  tw[year == 2021 & month == 1 & !is.na(coldest_raw),
+     .(check = "January 2021 vs coldest month", sites = .N, median_measured = median(t),
+       bias_dynqual = median(coldest_raw - t), bias_corrected = median(coldest_cor - t))],
+  tw[year == 2026 & month == 8 & !is.na(warmest_raw),
+     .(check = "August 2026 vs warmest month", sites = .N, median_measured = median(t),
+       bias_dynqual = median(warmest_raw - t), bias_corrected = median(warmest_cor - t))])
+fwrite(taiwan, file.path(out_dir, "taiwan_check.csv"))
+cat("\nTaiwan, single daytime samples (median difference, model minus measured):\n"); print(taiwan, digits = 2)
+
+# ---- Values at the prawn records, before and after ----
+rec <- fread("data/derived/river_model/records_used.csv")
+rxy <- as.matrix(rec[, .(longitude, latitude)])
+rec_change <- data.table(country = rec$country,
+  coldest_raw = terra::extract(water[["water_temp_coldest"]], rxy)[, 1],
+  coldest_cor = terra::extract(corrected[["water_temp_coldest"]], rxy)[, 1],
+  warmest_raw = terra::extract(water[["water_temp_warmest"]], rxy)[, 1],
+  warmest_cor = terra::extract(corrected[["water_temp_warmest"]], rxy)[, 1])
+summ <- rec_change[, .(n = .N, coldest_change = round(median(coldest_cor - coldest_raw), 1),
+                       warmest_change = round(median(warmest_cor - warmest_raw), 1)), by = country][order(-n)]
+fwrite(summ, file.path(out_dir, "change_at_records_by_country.csv"))
+cat("\nMedian change at the prawn records (corrected minus DynQual):\n"); print(summ)
+tmpFiles(current = TRUE, remove = TRUE)
+cat("Done\n")
+})
+run_if_needed("water_temperature_correction",
+              step_water_temperature_correction,
+              inputs = c("data/derived/water_temperature_check/sites.csv",
+                       "data/derived/river_model/records_used.csv"),
+              outputs = c("data/derived/water_temperature_correction/coefficients.csv",
+                        "data/derived/water_temperature_correction/leave_region_out.csv"))
+```
+
+## Water temperature in Taiwan (native range)
+
+Downloads the MOENV monitoring data the first time (needs the API key in `~/.Renviron`).
+About 3 minutes.
+
+```{r}
+#| label: step-taiwan-check
+# DynQual water temperature against measurements in Taiwan (native range).
+#
+# Measurements: MOENV river water quality monitoring (dataset WQX_P_01), monthly samples at
+# about 300 stations. The open-data API only holds data from January 2017. Older data are on
+# MOENV's water quality monitoring site and are not used here.
+#
+# Comparison:
+#   A. same years: measured 2017-2019 against DynQual's historical run for 2017-2019
+#   B. measured 2017 onwards (all years) against DynQual 2000-2019, the period the water
+#      model was fitted on. Recent warming makes the measured values somewhat higher here.
+# For each station and calendar month the mean of the samples; a month counts if it has
+# samples from at least 2 years. Only stations with all 12 months. Measurements are single
+# daytime samples, so they are probably a little warmer than a monthly mean.
+#
+# The API key is read from the environment variable MOENV_API_KEY (in ~/.Renviron) and is
+# never written to files or printed.
+
+step_taiwan_temperature_check <- quote({
+suppressPackageStartupMessages({
+  library(terra); library(dplyr); library(readr); library(tidyr); library(jsonlite)
+})
+
+data_disk <- "/Volumes/Disk_OR/Freshwater_Invasion_Risk_data"
+if (!dir.exists(data_disk)) stop("Plug in the external disk Disk_OR: ", data_disk)
+cache    <- file.path(data_disk, "river_prawn_cache")
+raw_file <- "data/raw/taiwan_wqx_p_01_water_temperature.csv"
+out_dir  <- "data/derived/taiwan_temperature_check"
+fig_dir  <- "outputs/figures"
+dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
+
+# ---- Download water temperature (item WT) ----
+if (!file.exists(raw_file)) {
+  key <- Sys.getenv("MOENV_API_KEY")
+  if (!grepl("^[0-9a-f-]{36}$", key)) stop("Put MOENV_API_KEY=<your key> in ~/.Renviron")
+  hide <- \(x) gsub("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", "<key>", x)
+  get_page <- function(offset) {
+    u <- sprintf("https://data.moenv.gov.tw/api/v2/wqx_p_01?api_key=%s&format=JSON&limit=1000&offset=%d&filters=itemengabbreviation,EQ,WT&sort=sampledate%%20asc",
+                 key, offset)
+    for (attempt in 1:3) {
+      x <- tryCatch(fromJSON(paste(readLines(url(u), warn = FALSE, encoding = "UTF-8"), collapse = "")),
+                    error = \(e) { message("retry: ", hide(conditionMessage(e))); NULL })
+      if (!is.null(x)) return(x)
+      Sys.sleep(5)
+    }
+    stop("download failed at offset ", offset)
+  }
+  pages <- list(); offset <- 0
+  repeat {
+    p <- get_page(offset)
+    if (length(p) == 0 || NROW(p) == 0) break
+    pages[[length(pages) + 1]] <- as_tibble(p)
+    if (NROW(p) < 1000) break
+    offset <- offset + 1000
+    Sys.sleep(0.5)
+  }
+  wt <- bind_rows(pages) |>
+    select(siteid, sitename, county, basin, river, twd97lon, twd97lat, sampledate, itemvalue, itemunit, note)
+  write_csv(wt, raw_file)
+  cat("Downloaded", nrow(wt), "water temperature rows in", length(pages), "calls\n")
+}
+
+wt <- read_csv(raw_file, col_types = cols(.default = "c")) |>
+  mutate(lon = as.numeric(twd97lon), lat = as.numeric(twd97lat), value = suppressWarnings(as.numeric(itemvalue)),
+         date = coalesce(as.Date(substr(sampledate, 1, 10), "%Y-%m-%d"), as.Date(substr(sampledate, 1, 8), "%Y%m%d")),
+         year = as.integer(format(date, "%Y")),
+         month = as.integer(format(date, "%m"))) |>
+  filter(!is.na(value), value > 0, value < 40, !is.na(lon), !is.na(lat), !is.na(date)) |>
+  distinct(siteid, date, value, .keep_all = TRUE)   # 2020 has many rows listed twice
+cat(nrow(wt), "usable samples,", n_distinct(wt$siteid), "stations,", format(min(wt$date)), "to", format(max(wt$date)), "\n")
+
+# station coordinates: the most recent ones (a few stations moved slightly)
+stations <- wt |> arrange(desc(date)) |> distinct(siteid, .keep_all = TRUE) |> select(siteid, sitename, river, lon, lat)
+
+climatology <- function(d) {
+  d |> group_by(siteid, month, year) |> summarise(value = mean(value), .groups = "drop") |>
+    group_by(siteid, month) |> summarise(measured = mean(value), years = n(), .groups = "drop") |>
+    filter(years >= 2) |> group_by(siteid) |> filter(n() == 12) |> ungroup()
+}
+obs_same <- climatology(wt |> filter(year %in% 2017:2019)) |> mutate(comparison = "A. same years 2017-2019")
+obs_all  <- climatology(wt) |> mutate(comparison = "B. measured 2017 on vs DynQual 2000-2019")
+
+# ---- DynQual at the stations ----
+pts <- as.matrix(stations[, c("lon", "lat")])
+hist_t <- rast(file.path(data_disk, "dynqual", "historical_1980_2019", "waterTemperature_monthlyAvg_1980_2019.nc"))
+tm <- format(time(hist_t), "%Y")
+dq_1719 <- terra::extract(hist_t[[which(tm %in% 2017:2019)]], pts)
+dq_1719 <- sapply(1:12, \(m) rowMeans(dq_1719[, seq(m, 36, by = 12)]))
+dq_0019 <- as.matrix(terra::extract(rast(file.path(cache, "dynqual_temperature_monthly_2000_2019.tif")), pts))
+flow <- rowMeans(as.matrix(terra::extract(rast(file.path(cache, "dynqual_flow_monthly_2000_2019.tif")), pts)))
+corrected <- terra::extract(rast(file.path(cache, "river_model_variables_corrected_2000_2019.tif"))[[1:3]], pts)
+to_long <- \(m, name) as_tibble(m, .name_repair = \(x) as.character(1:12)) |> mutate(siteid = stations$siteid) |>
+  pivot_longer(-siteid, names_to = "month", values_to = name) |> mutate(month = as.integer(month))
+model <- full_join(to_long(dq_1719, "dynqual_2017_2019"), to_long(dq_0019, "dynqual_2000_2019"), by = c("siteid", "month"))
+
+pairs <- bind_rows(
+  obs_same |> left_join(model |> select(siteid, month, dynqual = dynqual_2017_2019), by = c("siteid", "month")),
+  obs_all  |> left_join(model |> select(siteid, month, dynqual = dynqual_2000_2019), by = c("siteid", "month"))) |>
+  left_join(tibble(siteid = stations$siteid, flow_m3s = flow), by = "siteid") |>
+  filter(!is.na(dynqual)) |>
+  mutate(flow_class = cut(flow_m3s, c(-Inf, 1, 10, Inf), labels = c("< 1", "1-10", "> 10")))
+
+# per station: yearly mean, warmest and coldest month
+per_station <- pairs |> group_by(comparison, siteid, flow_class) |>
+  summarise(mean_measured = mean(measured), mean_dynqual = mean(dynqual),
+            warmest_measured = max(measured), warmest_dynqual = max(dynqual),
+            coldest_measured = min(measured), coldest_dynqual = min(dynqual), .groups = "drop") |>
+  left_join(stations, by = "siteid")
+write_csv(per_station, file.path(out_dir, "per_station.csv"))
+
+long <- per_station |>
+  pivot_longer(c(starts_with("mean_"), starts_with("warmest_"), starts_with("coldest_")),
+               names_to = c("variable", "source"), names_sep = "_") |>
+  pivot_wider(names_from = source, values_from = value) |> mutate(diff = dynqual - measured)
+summarise_diff <- \(d) d |> summarise(stations = n(), bias = mean(diff), median_diff = median(diff),
+                                      mean_abs_error = mean(abs(diff)), correlation = cor(dynqual, measured), .groups = "drop")
+summary_all  <- long |> group_by(comparison, variable) |> summarise_diff() |> mutate(flow_class = "all")
+summary_flow <- long |> group_by(comparison, variable, flow_class = as.character(flow_class)) |> summarise_diff()
+summary_tab <- bind_rows(summary_all, summary_flow) |> arrange(comparison, variable, flow_class)
+write_csv(summary_tab, file.path(out_dir, "summary.csv"))
+cat("\nDynQual minus measured (degrees C):\n"); print(as.data.frame(summary_tab), digits = 2)
+
+# corrected temperatures (scripts/water_temperature_correction.R) against measured 2017 on
+corr <- tibble(siteid = stations$siteid, mean = corrected[, 1], warmest = corrected[, 2], coldest = corrected[, 3]) |>
+  pivot_longer(-siteid, names_to = "variable", values_to = "corrected") |>
+  inner_join(long |> filter(startsWith(comparison, "B")) |> select(siteid, variable, measured, dynqual), by = c("siteid", "variable")) |>
+  group_by(variable) |>
+  summarise(stations = n(), bias_dynqual = mean(dynqual - measured), bias_corrected = mean(corrected - measured),
+            mae_dynqual = mean(abs(dynqual - measured)), mae_corrected = mean(abs(corrected - measured)))
+write_csv(corr, file.path(out_dir, "corrected_vs_measured.csv"))
+cat("\nCorrected temperatures against measured 2017 on:\n"); print(as.data.frame(corr), digits = 2)
+
+# by calendar month (same years)
+by_month <- pairs |> filter(startsWith(comparison, "A")) |> group_by(month) |>
+  summarise(measured_median = median(measured), dynqual_median = median(dynqual),
+            diff_median = median(dynqual - measured), q25 = quantile(dynqual - measured, 0.25),
+            q75 = quantile(dynqual - measured, 0.75), .groups = "drop")
+write_csv(by_month, file.path(out_dir, "by_month_2017_2019.csv"))
+cat("\nBy month, 2017-2019 (median over stations):\n"); print(as.data.frame(by_month), digits = 2)
+
+# ---- Figure ----
+cols <- c("< 1" = "#9AA5B1", "1-10" = "#C46A0A", "> 10" = "#2166AC")
+png(file.path(fig_dir, "taiwan_temperature_check.png"), width = 2600, height = 1000, res = 200)
+par(mfrow = c(1, 3), mar = c(4.5, 4.5, 2.5, 1), oma = c(1.5, 0, 0, 0), las = 1)
+d <- long |> filter(startsWith(comparison, "A"))
+for (v in c("coldest", "mean", "warmest")) {
+  x <- d[d$variable == v, ]
+  lim <- range(c(x$measured, x$dynqual))
+  plot(x$measured, x$dynqual, xlim = lim, ylim = lim, pch = 21, bg = adjustcolor(cols[as.character(x$flow_class)], 0.8),
+       col = "white", cex = 1.1, xlab = "Measured (C)", ylab = "DynQual (C)", bty = "l",
+       main = "")
+  title(c(coldest = "Coldest month", mean = "Yearly mean", warmest = "Warmest month")[v], line = 1.3, cex.main = 1)
+  abline(0, 1, col = "grey40", lty = 2)
+  mtext(sprintf("mean difference %+.1f C", mean(x$dynqual - x$measured)), side = 3, line = 0.1, cex = 0.7, col = "grey30")
+  present <- names(cols)[names(cols) %in% as.character(d$flow_class)]
+  if (v == "coldest") legend("topleft", legend = paste("DynQual flow", present, "m3/s"), pt.bg = cols[present], pch = 21,
+                             col = "white", bty = "n", cex = 0.8)
+}
+mtext("Taiwan river stations (MOENV), 2017-2019, against DynQual 2017-2019. Dashed: 1 to 1.", side = 1,
+      outer = TRUE, line = 0.4, cex = 0.7)
+dev.off()
+cat("Done\n")
+})
+run_if_needed("taiwan_temperature_check",
+              step_taiwan_temperature_check,
+              inputs = character(0),
+              outputs = c("data/raw/taiwan_wqx_p_01_water_temperature.csv",
+                        "data/derived/taiwan_temperature_check/summary.csv"))
+```
+
+```{r}
+#| label: tbl-temperature-check
 temperature_check <- bind_rows(
   read_csv("data/derived/water_temperature_check/agreement_by_flow.csv", show_col_types = FALSE) |>
     filter(flow_class %in% c("10-100", "> 100")) |>
@@ -640,8 +1763,7 @@ temperature_check <- bind_rows(
     filter(startsWith(comparison, "A"), flow_class == "all") |>
     transmute(data = "Taiwan MOENV 2017-2019", variable, sites = stations, bias, mean_abs_error))
 write_csv(temperature_check, "outputs/tables/water_temperature_check.csv")
-knitr::kable(temperature_check, digits = 2,
-             caption = "DynQual water temperature minus measured (°C).")
+knitr::kable(temperature_check, digits = 2, caption = "DynQual water temperature minus measured (°C).")
 ```
 
 ```{r}
@@ -655,17 +1777,299 @@ show_figure("taiwan_temperature_check.png")
 ## Step 3: model comparison
 
 Climate, water, both together, and water with corrected temperatures, on the same records,
-background and tests.
+background and tests. About 1 hour.
 
 ```{r}
 #| label: step-3-comparison
-run_step("model_comparison.R", c("data/derived/model_comparison/test_summary.csv",
-                                 "data/derived/model_comparison/maxnet_models.rds"),
-         depends = c("data/derived/river_model/evaluation_summary.csv",
-                     "data/derived/water_temperature_correction/coefficients.csv"))
+# Step 3 of the modelling plan: compare three models on the same records, the same
+# background and the same tests.
+#   climate : the 12 WorldClim variables of Nekrasova et al. 2024 (step 1)
+#   water   : the 6 DynQual water variables (step 2)
+#   both    : all 18 together
+#   water_corrected : the water model with DynQual temperatures corrected by
+#             scripts/water_temperature_correction.R (a sensitivity test; the correction is
+#             fitted mostly on European and North American rivers)
+#
+# Test records: the sites of step 1, with coordinates of literature sites taken from the
+# current data/raw/literature_records.csv (the Guadalquivir point was corrected on 2026-12-16).
+#
+# Changes from steps 1 and 2:
+#   - Background: 10,000 random cells with water (mean flow at least min_flow m3/s) instead of
+#     any land cell. 95% of the records have at least 0.5 m3/s.
+#   - Everything on the 5 arc-minute DynQual grid (WorldClim averaged from 2.5 to 5 minutes).
+#   - Records: the 243 used in step 2 (step 1 records with DynQual values, one per cell).
+#   - Maps: mean of 10 cross-validation runs.
+#
+# Tests:
+#   1. random 10-fold cross-validation (optimistic, for reference)
+#   2. leave one region out: train on the other regions, predict the left-out one
+#   3. native range only: train on the native range, predict all introduced records
+#   4. the records Nekrasova et al. did not have (86 sites, from step 1)
+# Each test gives the AUC of the test records against the background (1 = perfect,
+# 0.5 = no better than chance) and the share of test records above the threshold that
+# maximises sensitivity + specificity on the training data.
+
+step_model_comparison <- quote({
+suppressPackageStartupMessages({
+  library(terra); library(dplyr); library(readr); library(tidyr); library(maxnet)
+})
+
+# ---- Settings ----
+data_disk <- "/Volumes/Disk_OR/Freshwater_Invasion_Risk_data"
+if (!dir.exists(data_disk)) stop("Plug in the external disk Disk_OR: ", data_disk)
+cache     <- file.path(data_disk, "river_prawn_cache")
+worldclim <- file.path(data_disk, "worldclim", "current_1970_2000")
+step1_dir <- "data/derived/nekrasova2024_replication"
+step2_dir <- "data/derived/river_model"
+out_dir   <- "data/derived/model_comparison"
+fig_dir   <- "outputs/figures"
+min_flow     <- 0.5        # m3/s; background cells must have at least this mean flow
+n_background <- 10000
+n_folds      <- 10
+europe       <- ext(-12, 45, 34, 72)
+seed         <- 2024
+native_countries <- c("CN", "HK", "MO", "TW", "JP", "KR", "KP", "VN", "MM")
+terra_tmp <- file.path(data_disk, "terra_tmp")
+dir.create(terra_tmp, showWarnings = FALSE)
+terraOptions(tempdir = terra_tmp, progress = 0)
+dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
+set.seed(seed)
+
+# ---- Variables on the 5' grid ----
+water <- rast(file.path(cache, "river_model_variables_2000_2019.tif"))
+wc_file <- file.path(cache, "worldclim_12_variables_5min.tif")
+if (!file.exists(wc_file)) {
+  bio <- c(1, 3, 4, 10, 11, 12, 15, 17)
+  wc <- c(rast(file.path(worldclim, sprintf("wc2.1_2.5m_bio_%d.tif", bio))),
+          rast(file.path(worldclim, "wc2.1_2.5m_tmin_01.tif")),
+          rast(file.path(worldclim, c("wc2.1_2.5m_prec_04.tif", "wc2.1_2.5m_prec_06.tif"))),
+          rast(file.path(worldclim, "wc2.1_2.5m_elev.tif")))
+  names(wc) <- c(paste0("bio", bio), "tmin1", "prec4", "prec6", "elev")
+  writeRaster(aggregate(wc, 2, fun = "mean", na.rm = TRUE), wc_file, overwrite = TRUE,
+              gdal = "COMPRESS=DEFLATE")
+}
+climate <- rast(wc_file)
+stopifnot(compareGeom(climate, water))
+corrected <- rast(file.path(cache, "river_model_variables_corrected_2000_2019.tif"))[[1:3]]
+names(corrected) <- paste0(names(corrected), "_corrected")
+env <- c(climate, water, corrected)
+var_sets <- list(climate = names(climate), water = names(water), both = c(names(climate), names(water)),
+                 water_corrected = c(names(corrected), setdiff(names(water), names(water)[1:3])))
+
+# ---- Records ----
+records <- read_csv(file.path(step2_dir, "records_used.csv"), show_col_types = FALSE) |>
+  select(longitude, latitude, country, origin, cell)
+records <- bind_cols(records, as.data.frame(env[records$cell]))
+records <- records |> filter(complete.cases(across(all_of(unique(unlist(var_sets))))))
+records <- records |> mutate(region = case_when(
+  country == "JP" ~ "Japan",
+  country == "KR" ~ "Korea",
+  country == "TW" ~ "Taiwan",
+  country %in% c("CN", "HK", "MO", "VN", "MM", "TH") ~ "China and south-east Asia",
+  country %in% c("UA", "MD", "BY", "RU", "RO", "BG") ~ "Europe and Black Sea",
+  country %in% c("IR", "IQ", "AM", "AZ", "GE", "KZ", "TM", "UZ") ~ "Caspian, Middle East, Central Asia",
+  country == "US" ~ "USA",
+  TRUE ~ "other"),
+  native = country %in% native_countries)
+records <- as.data.frame(records)
+cat(nrow(records), "records\n"); print(table(records$region))
+
+# ---- Background: random cells with water ----
+# Read one layer into memory and sample cell numbers; faster than spatSample on the disk.
+flow_values <- values(water[["log_flow"]], mat = FALSE)
+all_ok <- which(rowSums(is.na(values(env))) == 0)
+water_cells <- intersect(all_ok, which(flow_values >= log10(min_flow)))
+rm(flow_values)
+bg_cells <- sample(water_cells, n_background)
+background <- as.data.frame(env[bg_cells])
+cat("Cells with water and all variables:", length(water_cells), "of", length(all_ok), "land cells with data\n")
+
+# ---- Helpers ----
+auc <- function(p, a) {
+  r <- rank(c(p, a)); (sum(r[seq_along(p)]) - length(p) * (length(p) + 1) / 2) / (length(p) * length(a))
+}
+fit <- function(pres, vars) {   # NULL if glmnet does not converge
+  tryCatch(maxnet(c(rep(1, nrow(pres)), rep(0, nrow(background))),
+                  rbind(pres[, vars], background[, vars])),
+           error = function(e) NULL)
+}
+predict_mean <- function(models, d) {
+  models <- Filter(Negate(is.null), models)
+  rowMeans(sapply(models, \(m) predict(m, d, type = "cloglog")[, 1]))
+}
+best_threshold <- function(p_pres, p_bg) {
+  cand <- sort(unique(c(p_pres, p_bg)))
+  cand[which.max(sapply(cand, \(t) mean(p_pres >= t) + mean(p_bg < t) - 1))]
+}
+score <- function(models, train, test, vars) {
+  p_train <- predict_mean(models, train[, vars]); p_bg <- predict_mean(models, background[, vars])
+  p_test <- predict_mean(models, test[, vars]); thr <- best_threshold(p_train, p_bg)
+  tibble(n_test = nrow(test), auc = auc(p_test, p_bg), share_above = mean(p_test >= thr),
+         background_above = mean(p_bg >= thr), threshold = thr)
+}
+
+# ---- 1. Random 10-fold cross-validation; these models also make the maps ----
+fold <- sample(rep(seq_len(n_folds), length.out = nrow(records)))
+cv_models <- list(); results <- tibble()
+for (model in names(var_sets)) {
+  vars <- var_sets[[model]]
+  cv_models[[model]] <- lapply(seq_len(n_folds), \(k) fit(records[fold != k, ], vars))
+  for (k in seq_len(n_folds)) {
+    if (is.null(cv_models[[model]][[k]])) next
+    results <- bind_rows(results, tibble(model, test = "random folds", part = paste("fold", k),
+                                         score(list(cv_models[[model]][[k]]), records[fold != k, ], records[fold == k, ], vars)))
+  }
+  cat(model, ":", sum(sapply(cv_models[[model]], is.null)), "of", n_folds, "folds did not converge\n")
+}
+saveRDS(cv_models, file.path(out_dir, "maxnet_models.rds"))
+
+# ---- 2. Leave one region out; 3. native range only ----
+for (model in names(var_sets)) {
+  vars <- var_sets[[model]]
+  for (r in unique(records$region)) {
+    # names differ from the "test" column of results: tibble() would use that column instead
+    train_set <- records[records$region != r, ]; test_set <- records[records$region == r, ]
+    m <- fit(train_set, vars)
+    if (!is.null(m)) results <- bind_rows(results, tibble(model, test = "region left out", part = r,
+                                                          score(list(m), train_set, test_set, vars)))
+  }
+  train_set <- records[records$native, ]
+  m <- fit(train_set, vars)
+  if (!is.null(m)) {
+    results <- bind_rows(results, tibble(model, test = "native only", part = "introduced records used in step 1",
+                                         score(list(m), train_set, records[!records$native, ], vars)))
+  }
+  assign(paste0("native_model_", model), m)
+}
+
+# ---- 4. Records they did not have ----
+new_sites <- read_csv(file.path(step1_dir, "test_sites_not_in_their_data.csv"), show_col_types = FALSE) |>
+  select(origin, site, country, latitude, longitude)
+lit_now <- read_csv("data/raw/literature_records.csv", show_col_types = FALSE) |>
+  select(site, source, lat_now = latitude, lon_now = longitude)
+new_sites <- new_sites |> left_join(lit_now, by = c("site", "origin" = "source")) |>
+  mutate(latitude = coalesce(lat_now, latitude), longitude = coalesce(lon_now, longitude)) |>
+  select(-lat_now, -lon_now)
+new_sites <- bind_cols(new_sites, as.data.frame(terra::extract(env, as.matrix(new_sites[, c("longitude", "latitude")]))))
+new_sites <- as.data.frame(new_sites[complete.cases(new_sites[, unique(unlist(var_sets))]), ])
+not_us <- new_sites[new_sites$country != "US", ]
+for (model in names(var_sets)) {
+  vars <- var_sets[[model]]
+  results <- bind_rows(results,
+    tibble(model, test = "new records", part = "all", score(cv_models[[model]], records, new_sites, vars)),
+    tibble(model, test = "new records", part = "without California", score(cv_models[[model]], records, not_us, vars)))
+  native_m <- get(paste0("native_model_", model))
+  if (!is.null(native_m)) results <- bind_rows(results,
+    tibble(model, test = "new records, native-only model", part = "all",
+           score(list(native_m), records[records$native, ], new_sites, vars)))
+  new_sites[[paste0(model, "_suitability")]] <- predict_mean(cv_models[[model]], new_sites[, vars])
+}
+write_csv(results, file.path(out_dir, "test_results.csv"))
+write_csv(new_sites |> select(origin, site, country, latitude, longitude, ends_with("_suitability")),
+          file.path(out_dir, "new_sites_three_models.csv"))
+
+summary_table <- results |>
+  group_by(model, test, part = if_else(test == "random folds", "mean of folds", part)) |>
+  summarise(n_test = sum(n_test), auc = mean(auc), share_above = mean(share_above),
+            background_above = mean(background_above), .groups = "drop")
+write_csv(summary_table, file.path(out_dir, "test_summary.csv"))
+wide <- summary_table |> select(model, test, part, n_test, auc) |>
+  pivot_wider(names_from = model, values_from = auc) |> arrange(test, part)
+cat("\nAUC of test records against water background:\n"); print(as.data.frame(wide), digits = 3)
+wide2 <- summary_table |> select(model, test, part, share_above) |>
+  pivot_wider(names_from = model, values_from = share_above) |> arrange(test, part)
+cat("\nShare of test records above the threshold:\n"); print(as.data.frame(wide2), digits = 2)
+
+# ---- Maps ----
+predict_map <- function(e, models, file) {
+  models <- Filter(Negate(is.null), models)
+  r <- predict(e, models, fun = \(m, d) predict_mean(m, d), na.rm = TRUE)
+  names(r) <- "suitability"
+  writeRaster(r, file.path(out_dir, file), overwrite = TRUE, gdal = "COMPRESS=DEFLATE")
+}
+maps_eu <- lapply(names(var_sets), \(m) predict_map(crop(env[[var_sets[[m]]]], europe), cv_models[[m]],
+                                                    paste0("europe_", m, "_5min.tif")))
+maps_world <- lapply(names(var_sets), \(m) predict_map(env[[var_sets[[m]]]], cv_models[[m]],
+                                                       paste0("world_", m, "_5min.tif")))
+names(maps_eu) <- names(maps_world) <- names(var_sets)
+# share of European water cells above each model's threshold (from the 10-fold runs)
+thr_cv <- results |> filter(test == "random folds") |> group_by(model) |> summarise(threshold = mean(threshold))
+eu_water <- crop(water[["log_flow"]], europe) >= log10(min_flow)
+area <- sapply(names(var_sets), \(m) {
+  t <- thr_cv$threshold[thr_cv$model == m]
+  global(mask(maps_eu[[m]] >= t, eu_water, maskvalues = c(0, NA)), "mean", na.rm = TRUE)[1, 1]
+})
+cat("\nShare of European water cells above each model's threshold:\n"); print(round(area, 3))
+write_csv(tibble(model = names(area), share_of_european_water_cells_above_threshold = area,
+                 threshold = thr_cv$threshold[match(names(area), thr_cv$model)]),
+          file.path(out_dir, "europe_area_above_threshold.csv"))
+
+# ---- Figures ----
+pal <- hcl.colors(100, "Reds 3", rev = TRUE)
+titles <- c(climate = "Air climate (12 WorldClim variables)", water = "Water (6 DynQual variables)",
+            both = "Both (18 variables)", water_corrected = "Water, corrected temperatures")
+land <- !is.na(water[["sea_km"]])
+panel <- function(r, title, e, pts_used = NULL, pts_new = NULL) {
+  plot(crop(land, e), col = c("white", "grey92"), legend = FALSE, axes = FALSE, mar = c(1, 1, 2, 4))
+  plot(r, col = pal, range = c(0, 1), add = TRUE, plg = list(title = "Suitability", cex = 0.8))
+  if (!is.null(pts_used)) points(pts_used$longitude, pts_used$latitude, pch = 16, cex = 0.5, col = "grey20")
+  if (!is.null(pts_new)) points(pts_new$longitude, pts_new$latitude, pch = 21, cex = 0.9, bg = "#3B82F6", col = "white")
+  title(title, cex.main = 1)
+}
+in_e <- \(d, e) d[d$longitude > xmin(e) & d$longitude < xmax(e) & d$latitude > ymin(e) & d$latitude < ymax(e), ]
+png(file.path(fig_dir, "model_comparison_europe.png"), width = 2400, height = 2300, res = 200)
+par(mfrow = c(2, 2))
+for (m in names(var_sets)) panel(maps_eu[[m]], titles[m], europe, in_e(records, europe), in_e(new_sites, europe))
+mtext("Background: cells with water. Dark dots: records used. Blue: records they did not have.",
+      side = 1, outer = TRUE, line = -1.2, cex = 0.8)
+dev.off()
+png(file.path(fig_dir, "model_comparison_world.png"), width = 2400, height = 4400, res = 200)
+par(mfrow = c(4, 1))
+for (m in names(var_sets)) panel(maps_world[[m]], titles[m], ext(maps_world[[m]]), records, new_sites)
+dev.off()
+
+# Test results as a dot chart: one row per test, one colour per model
+cols <- c(climate = "#0072B2", water = "#E69F00", both = "#009E73", water_corrected = "#CC79A7")
+plot_data <- summary_table |> filter(test != "random folds" | part == "mean of folds") |>
+  mutate(label = case_when(test == "random folds" ~ "Random folds (optimistic)",
+                           test == "region left out" ~ paste("Left out:", part),
+                           test == "native only" ~ "Native only -> introduced records",
+                           test == "new records" ~ paste("New records,", part),
+                           TRUE ~ paste("Native only -> new records")))
+rows <- unique(plot_data$label)
+png(file.path(fig_dir, "model_comparison_tests.png"), width = 2000, height = 1400, res = 200)
+par(mar = c(4, 17, 2, 1))
+plot(NA, xlim = c(0.4, 1), ylim = c(0.5, length(rows) + 0.5), yaxt = "n", xlab = "AUC against water background",
+     ylab = "", main = "")
+abline(v = c(0.5, 0.7, 0.9), col = "grey88"); abline(h = seq_along(rows), col = "grey95")
+axis(2, at = seq_along(rows), labels = rows, las = 1, cex.axis = 0.8)
+for (m in names(var_sets)) {
+  d <- plot_data[plot_data$model == m, ]
+  points(d$auc, match(d$label, rows) + c(climate = -0.27, water = -0.09, both = 0.09, water_corrected = 0.27)[m], pch = 19, col = cols[m], cex = 1.2)
+}
+legend("bottomleft", legend = titles, col = cols, pch = 19, bty = "n", cex = 0.8)
+text(0.5, length(rows) + 0.45, "chance", cex = 0.7, col = "grey40")
+dev.off()
+tmpFiles(current = TRUE, remove = TRUE)
+cat("Done\n")
+})
+run_if_needed("model_comparison",
+              step_model_comparison,
+              inputs = c("data/derived/river_model/records_used.csv",
+                       "data/derived/nekrasova2024_replication/test_sites_not_in_their_data.csv",
+                       "data/raw/literature_records.csv",
+                       "data/derived/water_temperature_correction/coefficients.csv"),
+              outputs = c("data/derived/model_comparison/test_summary.csv",
+                        "data/derived/model_comparison/maxnet_models.rds",
+                        "data/derived/model_comparison/europe_area_above_threshold.csv",
+                        "data/derived/model_comparison/new_sites_three_models.csv"))
+```
+
+```{r}
+#| label: tbl-step-3
 model_tests <- read_csv("data/derived/model_comparison/test_summary.csv", show_col_types = FALSE) |>
   filter(test != "random folds" | part == "mean of folds") |>
-  select(test, part, n_test, model, auc) |>
+  select(test, part, model, auc) |>
   tidyr::pivot_wider(names_from = model, values_from = auc)
 write_csv(model_tests, "outputs/tables/model_tests_auc.csv")
 knitr::kable(model_tests, digits = 3, caption = "Step 3: AUC of test records against the water background.")
@@ -680,12 +2084,303 @@ show_figure("model_comparison_europe.png")
 ## Step 4: future suitability (water model)
 
 Five climate models × three scenarios × four periods, using DynQual's future runs as changes
-from 2000–2019. SSP5-8.5 is shown as an upper bound only (see logbook, 2026-12-16).
+from 2000–2019. SSP5-8.5 is an upper bound only (see logbook, 2026-12-16). About 30 minutes.
 
 ```{r}
 #| label: step-4-future
-run_step("future_projection.R", "data/derived/future_projection/area_above_threshold.csv",
-         depends = "data/derived/model_comparison/maxnet_models.rds")
+# Step 4 of the modelling plan: future suitability with the water model.
+#
+# Model: the water model of step 3 (6 DynQual variables, water background; the 10-fold
+# cross-validation runs saved in data/derived/model_comparison/maxnet_models.rds, mean of
+# the runs that converged). The threshold is the one used in step 3 (mean over the folds).
+#
+# Future water conditions: DynQual future runs (Jones et al. 2023, 10.5281/zenodo.7811612),
+# 5 climate models (GFDL, IPSL, MPI, MRI, UKESM) x 3 scenarios (SSP1-2.6, SSP3-7.0,
+# SSP5-8.5) x 4 periods (2021-2040, 2041-2060, 2061-2080, 2081-2100). Each file holds the
+# 12 monthly means of the period.
+#
+# Change method ("delta"): the model was fitted on the 2000-2019 historical run, so the
+# future runs are not used directly. For each month and cell:
+#   water temperature = 2000-2019 value + (future period - same climate model 2005-2020)
+#   discharge         = 2000-2019 value x (future period / same climate model 2005-2020),
+#                       ratio limited to 0.1 to 10
+# Water temperature below 0.1 is set to 0.1, as in DynQual. Distance to the sea does not
+# change. The six model variables are then made from these monthly values, as in step 2.
+#
+# Cells: cells with all six variables in 2000-2019 and a mean flow of at least 0.5 m3/s (the
+# background of step 3), plus the cells of all records. The cell set does not change in the
+# future, so drying rivers are not removed.
+
+step_future_projection <- quote({
+suppressPackageStartupMessages({
+  library(terra); library(dplyr); library(readr); library(tidyr); library(maxnet)
+})
+
+# ---- Settings ----
+data_disk <- "/Volumes/Disk_OR/Freshwater_Invasion_Risk_data"
+if (!dir.exists(data_disk)) stop("Plug in the external disk Disk_OR: ", data_disk)
+cache      <- file.path(data_disk, "river_prawn_cache")
+future_dir <- file.path(data_disk, "dynqual", "future", "future_water_quality")
+disk_out   <- file.path(cache, "future_projection")
+out_dir    <- "data/derived/future_projection"
+fig_dir    <- "outputs/figures"
+gcms     <- c("GFDL", "IPSL", "MPI", "MRI", "UKESM")
+ssps     <- c("ssp126", "ssp370", "ssp585")
+periods  <- c("2021_2040", "2041_2060", "2061_2080", "2081_2100")
+ssp_names <- c(ssp126 = "SSP1-2.6", ssp370 = "SSP3-7.0", ssp585 = "SSP5-8.5")
+min_flow <- 0.5
+ratio_limits <- c(0.1, 10)
+europe   <- ext(-12, 45, 34, 72)
+native_countries <- c("CN", "HK", "MO", "TW", "JP", "KR", "KP", "VN", "MM")
+terra_tmp <- file.path(data_disk, "terra_tmp")
+dir.create(terra_tmp, showWarnings = FALSE)
+terraOptions(tempdir = terra_tmp, progress = 0)
+dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
+dir.create(disk_out, recursive = TRUE, showWarnings = FALSE)
+
+# ---- Model and threshold from step 3 ----
+models <- Filter(Negate(is.null), readRDS("data/derived/model_comparison/maxnet_models.rds")$water)
+threshold <- read_csv("data/derived/model_comparison/europe_area_above_threshold.csv", show_col_types = FALSE) |>
+  filter(model == "water") |> pull(threshold)
+predict_mean <- function(d) rowMeans(sapply(models, \(m) predict(m, d, type = "cloglog")[, 1]))
+cat(length(models), "model runs, threshold", round(threshold, 3), "\n")
+
+# ---- Cells ----
+base <- rast(file.path(cache, "river_model_variables_2000_2019.tif"))
+vars <- names(base)
+base_values <- values(base)
+complete <- which(rowSums(is.na(base_values)) == 0)
+
+records <- read_csv("data/derived/river_model/records_used.csv", show_col_types = FALSE) |>
+  select(longitude, latitude, country, cell) |>
+  mutate(group = if_else(country %in% native_countries, "Records used, native range",
+                         "Records used, introduced range"))
+new_sites <- read_csv("data/derived/model_comparison/new_sites_three_models.csv", show_col_types = FALSE) |>
+  select(longitude, latitude, country, site) |>
+  mutate(cell = cellFromXY(base, cbind(longitude, latitude)),
+         group = case_when(country == "US" & longitude < -100 ~ "New records, California",
+                           longitude > xmin(europe) & longitude < xmax(europe) &
+                             latitude > ymin(europe) & latitude < ymax(europe) ~ "New records, Europe",
+                           TRUE ~ "New records, other"))
+sites <- bind_rows(records, new_sites) |> filter(cell %in% complete)
+
+water_cells <- complete[base_values[complete, "log_flow"] >= log10(min_flow)]
+cells <- sort(unique(c(water_cells, sites$cell)))
+is_water <- cells %in% water_cells
+B <- as.data.frame(base_values[cells, ]); rm(base_values); invisible(gc())
+cat(length(cells), "cells,", sum(is_water), "with water\n")
+
+# regions for summaries
+xy <- xyFromCell(base, cells)
+in_box <- \(x1, x2, y1, y2) xy[, 1] > x1 & xy[, 1] < x2 & xy[, 2] > y1 & xy[, 2] < y2
+danube <- vect(file.path(cache, "hybas_eu_lev03_v1c", "hybas_eu_lev03_v1c.shp"))
+danube <- danube[relate(danube, vect(cbind(16.37, 48.21), crs = "EPSG:4326"), "contains")[, 1], ]
+regions <- list(
+  "Europe" = in_box(-12, 45, 34, 72),
+  "Danube basin" = relate(vect(xy, crs = "EPSG:4326"), danube, "intersects")[, 1],
+  "East Asia (97-146 E, 8-46 N)" = in_box(97, 146, 8, 46),
+  "USA and southern Canada" = in_box(-130, -60, 24, 55))
+
+# monthly 2000-2019 values for the cells
+T0 <- values(rast(file.path(cache, "dynqual_temperature_monthly_2000_2019.tif")))[cells, ]
+F0 <- values(rast(file.path(cache, "dynqual_flow_monthly_2000_2019.tif")))[cells, ]
+
+# ---- Projection ----
+read_cells <- function(variable, gcm, ssp, period) {
+  f <- file.path(future_dir, gcm, ssp, sprintf("%s_monthAvg_%s_%s_%s.nc", variable, gcm, ssp, period))
+  v <- values(rast(f))[cells, ]; invisible(gc()); v
+}
+make_vars <- function(Tm, Fm) {
+  data.frame(water_temp_mean = rowMeans(Tm), water_temp_warmest = apply(Tm, 1, max),
+             water_temp_coldest = apply(Tm, 1, min),
+             log_flow = log10(rowMeans(Fm) + 0.001),
+             flow_range = log10((apply(Fm, 1, max) + 0.001) / (apply(Fm, 1, min) + 0.001)),
+             sea_km = B$sea_km)
+}
+p_now <- predict_mean(B[, vars])
+combos <- expand_grid(gcm = gcms, ssp = ssps, period = periods)
+P <- matrix(NA_real_, length(cells), nrow(combos))
+checks <- tibble()
+for (g in gcms) for (s in ssps) {
+  t_ref <- read_cells("waterTemp", g, s, "2005_2020"); f_ref <- read_cells("discharge", g, s, "2005_2020")
+  # how close the climate model's 2005-2020 run is to the 2000-2019 historical run
+  ref_diff_t <- median(rowMeans(t_ref - 273.15) - rowMeans(T0), na.rm = TRUE)
+  for (pe in periods) {
+    i <- which(combos$gcm == g & combos$ssp == s & combos$period == pe)
+    dt <- read_cells("waterTemp", g, s, pe) - t_ref
+    ratio <- (read_cells("discharge", g, s, pe) + 0.001) / (f_ref + 0.001)
+    missing <- rowSums(is.na(dt) | is.na(ratio)) > 0
+    dt[is.na(dt)] <- 0; ratio[is.na(ratio)] <- 1
+    limited <- mean(ratio < ratio_limits[1] | ratio > ratio_limits[2])
+    ratio <- pmin(pmax(ratio, ratio_limits[1]), ratio_limits[2])
+    V <- make_vars(pmax(T0 + dt, 0.1), F0 * ratio)
+    P[, i] <- predict_mean(V)
+    checks <- bind_rows(checks, tibble(
+      gcm = g, ssp = s, period = pe, ref_minus_historical_temp = ref_diff_t,
+      cells_without_future_values = mean(missing), monthly_flow_ratios_limited = limited,
+      change_mean_temp_europe = median(V$water_temp_mean[regions$Europe & is_water] - B$water_temp_mean[regions$Europe & is_water]),
+      change_coldest_temp_europe = median(V$water_temp_coldest[regions$Europe & is_water] - B$water_temp_coldest[regions$Europe & is_water]),
+      change_coldest_temp_danube = median(V$water_temp_coldest[regions$`Danube basin` & is_water] - B$water_temp_coldest[regions$`Danube basin` & is_water]),
+      change_coldest_temp_east_asia = median(V$water_temp_coldest[regions[[3]] & is_water] - B$water_temp_coldest[regions[[3]] & is_water])))
+    r <- rast(base, nlyrs = 1); r[cells[is_water]] <- P[is_water, i]; names(r) <- "suitability"
+    writeRaster(r, file.path(disk_out, sprintf("water_model_%s_%s_%s.tif", g, s, pe)), overwrite = TRUE,
+                datatype = "FLT4S", gdal = "COMPRESS=DEFLATE")
+    cat(g, s, pe, "done\n")
+  }
+  rm(t_ref, f_ref); invisible(gc())
+}
+write_csv(checks, file.path(out_dir, "projection_checks.csv"))
+
+# ---- Summaries ----
+# share of water cells above the threshold, per region and run
+area <- bind_rows(
+  tibble(gcm = "none", ssp = "current", period = "2000_2019",
+         !!!lapply(regions, \(r) mean(p_now[r & is_water] >= threshold))),
+  bind_cols(combos, as_tibble(sapply(regions, \(r) colMeans(P[r & is_water, , drop = FALSE] >= threshold)))))
+area <- area |> pivot_longer(-c(gcm, ssp, period), names_to = "region", values_to = "share_above_threshold")
+write_csv(area, file.path(out_dir, "area_above_threshold.csv"))
+
+# sites: suitability now and in each run, then median and range over the climate models
+site_idx <- match(sites$cell, cells)
+sites_long <- bind_cols(sites |> select(group, site, country, longitude, latitude),
+                        current = p_now[site_idx], as_tibble(P[site_idx, ], .name_repair = \(x) paste(combos$gcm, combos$ssp, combos$period, sep = "|"))) |>
+  pivot_longer(contains("|"), names_to = "run", values_to = "suitability") |>
+  separate(run, c("gcm", "ssp", "period"), sep = "\\|")
+write_csv(sites_long, file.path(out_dir, "sites_all_runs.csv"))
+site_summary <- sites_long |>
+  group_by(group, ssp, period, gcm) |>
+  summarise(n = n(), median_suitability = median(suitability), share_above = mean(suitability >= threshold),
+            median_now = median(current), share_above_now = mean(current >= threshold), .groups = "drop") |>
+  group_by(group, n, ssp, period, median_now, share_above_now) |>
+  summarise(median_suitability = median(median_suitability), share_above_median = median(share_above),
+            share_above_min = min(share_above), share_above_max = max(share_above), .groups = "drop")
+write_csv(site_summary, file.path(out_dir, "site_groups_summary.csv"))
+
+# ---- Europe maps: median of the 5 climate models, change, and agreement ----
+eu_cells <- which(regions$Europe & is_water)
+to_raster <- function(v) { r <- rast(base, nlyrs = 1); r[cells[eu_cells]] <- v; crop(r, europe) }
+eu_now <- to_raster(p_now[eu_cells])
+writeRaster(eu_now, file.path(out_dir, "europe_current.tif"), overwrite = TRUE, gdal = "COMPRESS=DEFLATE")
+eu_median <- list(); eu_agree <- list()
+for (s in ssps) for (pe in periods) {
+  i <- which(combos$ssp == s & combos$period == pe)
+  key <- paste(s, pe, sep = "_")
+  eu_median[[key]] <- to_raster(apply(P[eu_cells, i], 1, median))
+  eu_agree[[key]] <- to_raster(rowSums(P[eu_cells, i] >= threshold))
+  writeRaster(c(eu_median[[key]], eu_agree[[key]]), file.path(out_dir, sprintf("europe_%s.tif", key)),
+              names = c("median_suitability", "climate_models_above_threshold"), overwrite = TRUE,
+              gdal = "COMPRESS=DEFLATE")
+}
+
+# ---- Printed summary ----
+cat("\nShare of water cells above the threshold (median of 5 climate models; current in brackets):\n")
+print(area |> filter(ssp != "current") |> group_by(region, ssp, period) |>
+        summarise(median = median(share_above_threshold), min = min(share_above_threshold),
+                  max = max(share_above_threshold), .groups = "drop") |>
+        left_join(area |> filter(ssp == "current") |> select(region, now = share_above_threshold), by = "region") |>
+        as.data.frame(), digits = 2)
+cat("\nSites (median over sites, then over climate models):\n")
+print(site_summary |> filter(period %in% c("2041_2060", "2081_2100")) |>
+        select(group, n, ssp, period, median_now, median_suitability, share_above_now, share_above_median) |>
+        as.data.frame(), digits = 2)
+cat("\nChecks (median over runs):\n")
+print(checks |> group_by(ssp, period) |> summarise(across(c(ref_minus_historical_temp, cells_without_future_values,
+        monthly_flow_ratios_limited, starts_with("change_")), median), .groups = "drop") |> as.data.frame(), digits = 2)
+
+# ---- Figures ----
+land <- crop(!is.na(base[["sea_km"]]), europe)
+pal <- hcl.colors(100, "Reds 3", rev = TRUE)
+pal_change <- hcl.colors(101, "Blue-Red 3")
+pal_agree <- c("grey85", hcl.colors(5, "Purples 3", rev = TRUE))
+period_names <- c("2021_2040" = "2021-2040", "2041_2060" = "2041-2060", "2061_2080" = "2061-2080", "2081_2100" = "2081-2100")
+eu_sites <- sites |> filter(longitude > -12, longitude < 45, latitude > 34, latitude < 72)
+base_plot <- function(title) {
+  plot(land, col = c("white", "grey94"), legend = FALSE, axes = FALSE, mar = c(0.5, 0.5, 2, 4.5))
+  title(title, cex.main = 1)
+}
+add_sites <- function() points(eu_sites$longitude, eu_sites$latitude, pch = 21, cex = 0.6, bg = "#3B82F6", col = "white", lwd = 0.5)
+
+# 1. median suitability per scenario and period
+png(file.path(fig_dir, "future_projection_europe.png"), width = 3200, height = 2500, res = 200)
+par(mfrow = c(3, 4), oma = c(1.5, 0, 0, 0))
+for (s in ssps) for (pe in periods) {
+  base_plot(paste(ssp_names[s], period_names[pe]))
+  plot(eu_median[[paste(s, pe, sep = "_")]], col = pal, range = c(0, 1), add = TRUE,
+       plg = list(title = "Suitability", cex = 0.7))
+  add_sites()
+}
+mtext("Water model, median of 5 climate models (DynQual). Only cells with water. Blue: records in Europe.",
+      side = 1, outer = TRUE, line = 0.3, cex = 0.8)
+dev.off()
+
+# 2. change by 2081-2100 and agreement between climate models
+png(file.path(fig_dir, "future_projection_change_europe.png"), width = 3000, height = 2000, res = 200)
+par(mfrow = c(2, 3), oma = c(1.5, 0, 0, 0))
+for (s in ssps) {
+  base_plot(paste(ssp_names[s], "2081-2100: change from 2000-2019"))
+  plot(clamp(eu_median[[paste(s, "2081_2100", sep = "_")]] - eu_now, -0.5, 0.5), col = pal_change,
+       range = c(-0.5, 0.5), add = TRUE, plg = list(title = "Change", cex = 0.7))
+  add_sites()
+}
+for (s in ssps) {
+  base_plot(paste(ssp_names[s], "2081-2100: climate models above threshold"))
+  plot(eu_agree[[paste(s, "2081_2100", sep = "_")]], col = pal_agree, type = "classes", levels = 0:5,
+       add = TRUE, plg = list(title = "Models (of 5)", cex = 0.7))
+  add_sites()
+}
+mtext("Change in suitability (median of 5 climate models) and number of climate models that rate the cell suitable.",
+      side = 1, outer = TRUE, line = 0.3, cex = 0.8)
+dev.off()
+
+# 3. share of water cells above the threshold over time
+ssp_cols <- c(ssp126 = "#2166AC", ssp370 = "#C46A0A", ssp585 = "#B0246A")
+mid_year <- c("2000_2019" = 2010, "2021_2040" = 2030, "2041_2060" = 2050, "2061_2080" = 2070, "2081_2100" = 2090)
+png(file.path(fig_dir, "future_projection_trends.png"), width = 2400, height = 1700, res = 200)
+par(mfrow = c(2, 2), mar = c(4, 4.5, 2.5, 5.5), las = 1)
+for (rg in names(regions)) {
+  d <- area |> filter(region == rg)
+  now <- d$share_above_threshold[d$ssp == "current"] * 100
+  dd <- d |> filter(ssp != "current") |> group_by(ssp, period) |>
+    summarise(med = median(share_above_threshold) * 100, lo = min(share_above_threshold) * 100,
+              hi = max(share_above_threshold) * 100, .groups = "drop") |> mutate(year = mid_year[period])
+  ylim <- c(0, max(c(dd$hi, now)) * 1.1)
+  plot(NA, xlim = c(2008, 2092), ylim = ylim, xlab = "", ylab = "Water cells rated suitable (%)",
+       main = rg, cex.main = 1, bty = "l", xaxt = "n")
+  axis(1, at = mid_year, labels = c("2000-19", "2021-40", "2041-60", "2061-80", "2081-2100"), cex.axis = 0.75)
+  abline(h = pretty(ylim), col = "grey92")
+  for (s in ssps) {
+    x <- dd |> filter(ssp == s) |> arrange(year)
+    polygon(c(2010, x$year, rev(x$year), 2010), c(now, x$hi, rev(x$lo), now),
+            col = adjustcolor(ssp_cols[s], 0.15), border = NA)
+    lines(c(2010, x$year), c(now, x$med), col = ssp_cols[s], lwd = 2)
+    points(x$year, x$med, pch = 19, col = ssp_cols[s], cex = 0.8)
+  }
+  # labels at the line ends, pushed apart so they do not overlap
+  ends <- dd |> filter(period == "2081_2100") |> arrange(med)
+  y <- ends$med; gap <- diff(ylim) * 0.05
+  for (k in seq_along(y)[-1]) y[k] <- max(y[k], y[k - 1] + gap)
+  segments(2091, ends$med, 2095, y, col = ssp_cols[ends$ssp], lwd = 1.5, xpd = TRUE)
+  text(2095, y, ssp_names[ends$ssp], pos = 4, xpd = TRUE, cex = 0.7, col = "grey20", offset = 0.2)
+  points(2010, now, pch = 19, col = "grey20")
+}
+mtext("Lines: median of 5 climate models; bands: lowest to highest model.", side = 1, outer = TRUE,
+      line = -1, cex = 0.75)
+dev.off()
+tmpFiles(current = TRUE, remove = TRUE)
+cat("Done\n")
+})
+run_if_needed("future_projection",
+              step_future_projection,
+              inputs = c("data/derived/model_comparison/maxnet_models.rds",
+                       "data/derived/model_comparison/europe_area_above_threshold.csv",
+                       "data/derived/river_model/records_used.csv",
+                       "data/derived/model_comparison/new_sites_three_models.csv"),
+              outputs = c("data/derived/future_projection/area_above_threshold.csv",
+                        "data/derived/future_projection/site_groups_summary.csv"))
+```
+
+```{r}
+#| label: tbl-step-4
 future_area <- read_csv("data/derived/future_projection/area_above_threshold.csv", show_col_types = FALSE) |>
   group_by(region, ssp, period) |>
   summarise(median_percent = 100 * median(share_above_threshold),
@@ -708,3 +2403,4 @@ show_figure("future_projection_trends.png")
 #| label: session-info
 sessionInfo()
 ```
+

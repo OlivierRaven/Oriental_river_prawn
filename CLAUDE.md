@@ -11,18 +11,22 @@ Postdoc project on the spread and effects of the invasive oriental river prawn, 
 
 ## Files
 
-- `index.qmd`: empty so far.
-- `analysis.qmd`: builds the interactive world map of records and river basins. Render with `quarto render analysis.qmd` (about 3 minutes, needs internet and the external disk). Output is `analysis.html`, which can be shared as a single file.
+The project follows Olivier's Open Research Workflow (https://olivierraven.github.io/Open_Research_Workflow/): all code in `analysis.qmd`, manuscript in `index.qmd`, `data/raw` read only, results in `data/derived`, figures and tables in `outputs/`. Git repository, public on GitHub: https://github.com/OlivierRaven/Oriental_river_prawn (branch `main`). Commit after each piece of work; push only when Olivier asks.
+
+- `README.md`, `LICENCE` (code MIT, data and text CC BY 4.0), `_quarto.yml` (project settings, bibliography), `.gitignore` (keeps out paper PDFs, `.tif`, `.rds`, zips, html and `outputs/`), `renv.lock` (R 4.6.1 and package versions; written with `renv::snapshot()`, renv not activated).
+- `index.qmd`: manuscript, empty so far.
+- `analysis.qmd`: the whole analysis. First the interactive world map of records and river basins, then one section per analysis step (river conditions, step 1 Nekrasova recreation at 0.1 and 0.01 degree, step 2 water model, temperature checks against GRQA, correction, Taiwan, step 3 model comparison, step 4 future). Render with `quarto render analysis.qmd`; output `analysis.html` (single shareable file). Needs internet (map) and the external disk.
+  - Each step's code sits in `quote({...})` and is run by `run_if_needed()`: only when its outputs are missing or its code (without comments), settings or input files changed. Stamps are in `data/derived/.stamps/`. Set `rerun_all_steps <- TRUE` to force everything (several hours). The environment variable `ANALYSIS_STAMP_ONLY=true` marks existing results as current without running.
+  - When a step's code or inputs change, the steps that read its outputs run again too (their inputs changed).
+- `scripts/`: empty; the former step scripts are in the first Git commit (b862aa1).
 - `data/raw/gbif_records.csv`: GBIF download as received. Set `refresh_gbif <- TRUE` in `analysis.qmd` to update it.
-- `data/raw/literature_records.csv`: sites copied from papers. Add new sites here as rows.
-- `data/raw/river_conditions.csv`: output of `scripts/river_conditions.R` (Olivier moved it here; the script writes to `data/derived/`).
+- `data/raw/literature_records.csv`: sites copied from papers. Add new sites here as rows; explain corrections in the `note` column.
 - `data/raw/WQX_P_01_Resource.zip`: Taiwan river monitoring data (MOENV WQX_P_01), downloaded by Olivier. Only the current release: 304 stations, single samples from January 2021, October 2025 and July to October 2026.
-- `data/raw/taiwan_wqx_p_01_water_temperature.csv`: water temperature samples from the MOENV API (2017 to 2026, 412 stations), downloaded by `scripts/taiwan_temperature_check.R`. The API key is in `~/.Renviron` as `MOENV_API_KEY`; never write it into files.
+- `data/raw/taiwan_wqx_p_01_water_temperature.csv`: water temperature samples from the MOENV API (2017 to 2026, 412 stations), downloaded by the Taiwan section of `analysis.qmd`. The API key is in `~/.Renviron` as `MOENV_API_KEY`; never write it into files.
 - `data/raw/nekrasova2024_inputs/`: the GBIF download (10.15468/dl.a2af8h) and USGS records used by Nekrasova et al. 2024.
-- `references/pdfs/`: full papers for Claude to read. The subfolder `to_add_to_library/` holds PDFs that Olivier still has to add to ScienceEcosystem.
-- `scripts/river_conditions.R`: river temperature, flow and salinity at the record sites. Run with `Rscript scripts/river_conditions.R` from the project folder. Output: `data/derived/river_conditions.csv`, one row per 10 km cell.
-- `scripts/river_model.R` (step 2), `scripts/model_comparison.R` (step 3), `scripts/water_temperature_check.R` (DynQual against measured temperatures), `scripts/water_temperature_correction.R` (corrected DynQual temperatures), `scripts/future_projection.R` (step 4, future maps), `scripts/taiwan_temperature_check.R` (DynQual against Taiwan measurements): run after the replication script; output in `data/derived/` folders of the same name and `outputs/figures/`.
-- `scripts/nekrasova2024_replication.R`: recreates the WorldClim MaxEnt model of Nekrasova et al. 2024. Run with `Rscript scripts/nekrasova2024_replication.R [thinning in degrees]`. Output in `data/derived/nekrasova2024_replication*/` and `outputs/figures/`.
+- `data/derived/river_conditions.csv`: river conditions at the record sites (moved back from `data/raw` on 2026-12-16, since it is derived). Other results in `data/derived/<step>/`.
+- `outputs/figures/`, `outputs/tables/`: regenerated, not tracked in Git.
+- `references/pdfs/`: full papers for Claude to read (not in Git: copyright). The subfolder `to_add_to_library/` holds PDFs that Olivier still has to add to ScienceEcosystem.
 - **Large data go on the external disk Disk_OR, never on the computer** (Olivier's request, 2026-12-15). Everything is under `/Volumes/Disk_OR/Freshwater_Invasion_Risk_data/`, and the scripts stop if the disk is not plugged in:
   - `river_prawn_cache/`: watershed and river downloads, and the DynQual and Bio-ORACLE averages for 2000 to 2019 (1.8 GB). Downloaded again if missing. Its subfolder `future_projection/` holds the 60 future world maps of step 4.
   - `dynqual/`: full DynQual data (about 97 GB). `historical_1980_2019/` has six monthly files (1980 to 2019); `future/future_water_quality/` has the unzipped scenarios (one salinity file missing, see 2026-12-15), and the zip is kept beside it.
@@ -357,3 +361,16 @@ To cite from a `.qmd` in the project root, add `bibliography: references/referen
   - Capinha et al. 2012 (`Capinha2013`): for two invasive crayfish in Europe, propagule pressure and climate suitability explain the distribution; propagule pressure dominates for the red swamp crayfish; climate models from invaded ranges work better than from the native range (same as our step 3).
   - Kutsarov et al. 2025 (from PDF snippet): the prawn spread up to 427 rkm (Pozharevo) and 500 rkm (Ruse) from 2019 to 2023.
 - Proposed step 5 (not started): a spread model kept separate from suitability: (a) natural spread along the river network plus canals (HydroRIVERS has no canals; add Main-Danube, Rhine-Rhône etc. by hand), with speed fitted to the Danube front; (b) human jumps (harbours and shipping, pet trade, angling, aquaculture), calibrated with known jumps (Passau, Lipót, Kövecses, Guadalquivir); (c) analogues: arrival times of Danube-origin species in the Rhine and Netherlands.
+
+**Project brought in line with the Open Research Workflow**
+- Olivier asked that the project follow his guide (https://olivierraven.github.io/Open_Research_Workflow/ and the starter template github.com/OlivierRaven/open-research-workflow-template). Changes:
+  - Added `_quarto.yml` (from the template), `.gitignore` (template plus: `references/pdfs/`, `*.tif`, `*.rds`, `.Renviron`), a full `README.md` (renamed from the empty `README.MD`), `LICENCE` (MIT for code, CC BY 4.0 for data and text, as the guide recommends; outside data keep their own licences), `outputs/tables/`.
+  - `renv.lock` written with `renv::snapshot(type = "implicit")`: R 4.6.1, 94 packages. renv itself was not activated (no `renv/` folder, no `.Rprofile`), so R works as before.
+  - `river_conditions.csv` moved from `data/raw/` back to `data/derived/`, because it is produced by the analysis and `data/raw` is read only in the workflow.
+  - Olivier first chose to keep the scripts with `analysis.qmd` as a hub, then asked for all code in `analysis.qmd` with long models run only when needed. Done: each former script is now a section of `analysis.qmd`, its code inside `quote({...})` and run by `run_if_needed()` (see Files). Tables for the manuscript are written to `outputs/tables/` (`water_temperature_check.csv`, `model_tests_auc.csv`, `future_area_suitable.csv`).
+- GitHub: Olivier created the public repository OlivierRaven/Oriental_river_prawn and pushed a first commit (b862aa1) with the earlier layout, including the separate scripts. `gh` is not logged in on this computer; pushing works through Olivier's own Git login.
+- The guide places large raw data on Zenodo; here the large data are public data sets with their own DOIs (listed in README), so they are cited rather than archived again.
+- Still open from the guide: a GitHub-Zenodo connection and DOI (at submission), a journal CSL in `_quarto.yml`, a citable GBIF download DOI for `gbif_records.csv`.
+- Old step scripts removed from `scripts/` with `git rm` (code now in `analysis.qmd`; old versions in commit b862aa1). README updated.
+- Tested: a normal render reports every step "up to date, not run" (about 4 minutes, mostly the map). A dummy-step test confirmed: code change or input change or missing output gives a re-run; a comment-only change does not.
+- **Problem found: Quarto cannot render in project mode here.** With `_quarto.yml` present, Quarto writes temporary files inside the project, and the path contains a colon (`Education:work`); Dart Sass reads the colon as its input:output separator and the theme step fails ("Theme file compilation failed"). Reproduced in a test folder `a:b`; the same project without a colon renders. Without `_quarto.yml` (single-file mode) rendering works. Fix: rename the folder `Education:work` (Olivier's decision, outside the project).

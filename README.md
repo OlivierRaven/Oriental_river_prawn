@@ -13,12 +13,14 @@ This project follows the [Open Research Workflow](https://olivierraven.github.io
 
 1. Open the project folder in Positron or RStudio.
 2. Install the R packages listed in `renv.lock` with `renv::restore()`.
-3. Make the large external data available (see *Data*). The scripts expect them under
+3. Make the large external data available (see *Data*). The analysis expects them under
    `/Volumes/Disk_OR/Freshwater_Invasion_Risk_data/` and stop with a message if that folder is
-   missing; change `data_disk` at the top of each script to use another location.
-4. Render `analysis.qmd`. It builds the map of records and runs each analysis step in
-   `scripts/` when that step's outputs are missing or older than its script. A full run from
-   scratch takes several hours; later renders reuse the saved results.
+   missing; change the disk paths in the settings at the top of each step to use another location.
+4. Render `analysis.qmd`. It builds the map of records and then runs each analysis step only
+   when needed: when its results are missing, or its code, settings or input files changed
+   since the last run (stamps in `data/derived/.stamps/`). A full run from scratch takes
+   several hours; a render with nothing changed takes a few minutes. Set
+   `rerun_all_steps <- TRUE` in `analysis.qmd` to force a complete run.
 5. Render `index.qmd` (once written).
 
 ## Folder structure
@@ -26,12 +28,11 @@ This project follows the [Open Research Workflow](https://olivierraven.github.io
 ```
 .
 ├── _quarto.yml            # project settings, bibliography
-├── analysis.qmd           # analytical record: map of records + one section per analysis step
+├── analysis.qmd           # all code: map of records + one section per analysis step
 ├── index.qmd              # manuscript (not yet written)
-├── scripts/               # analysis steps, run from analysis.qmd (or with Rscript)
 ├── data/
 │   ├── raw/               # data as received or typed over from papers; read only
-│   └── derived/           # results written by the scripts, one folder per step
+│   └── derived/           # results written by analysis.qmd, one folder per step
 ├── outputs/
 │   ├── figures/           # figures (regenerated, not tracked)
 │   └── tables/            # tables for the manuscript (regenerated, not tracked)
@@ -42,18 +43,18 @@ This project follows the [Open Research Workflow](https://olivierraven.github.io
 └── README.md
 ```
 
-### Analysis steps (`scripts/`)
+### Analysis steps (sections of `analysis.qmd`)
 
-| Script | What it does |
+| Step (stamp name) | What it does |
 |---|---|
-| `river_conditions.R` | DynQual river temperature, flow and salinity, and Bio-ORACLE sea salinity at the record sites |
-| `nekrasova2024_replication.R` | Step 1: recreates the WorldClim MaxEnt model of Nekrasova et al. (2024) |
-| `river_model.R` | Step 2: the same model with six DynQual water variables |
-| `model_comparison.R` | Step 3: climate, water, combined and corrected-water models tested on the same records |
-| `water_temperature_check.R` | DynQual water temperature against measurements (GRQA) |
-| `water_temperature_correction.R` | Statistical correction of DynQual temperature (sensitivity test) |
-| `taiwan_temperature_check.R` | DynQual water temperature against Taiwan's river monitoring |
-| `future_projection.R` | Step 4: future suitability, 5 climate models × 3 scenarios × 4 periods |
+| `river_conditions` | DynQual river temperature, flow and salinity, and Bio-ORACLE sea salinity at the record sites |
+| `nekrasova2024_replication` | Step 1: recreates the WorldClim MaxEnt model of Nekrasova et al. (2024) |
+| `river_model` | Step 2: the same model with six DynQual water variables |
+| `model_comparison` | Step 3: climate, water, combined and corrected-water models tested on the same records |
+| `water_temperature_check` | DynQual water temperature against measurements (GRQA) |
+| `water_temperature_correction` | Statistical correction of DynQual temperature (sensitivity test) |
+| `taiwan_temperature_check` | DynQual water temperature against Taiwan's river monitoring |
+| `future_projection` | Step 4: future suitability, 5 climate models × 3 scenarios × 4 periods |
 
 ### Raw data (`data/raw/`)
 
